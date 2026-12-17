@@ -8,9 +8,9 @@ DUMP        ?= ../simplewiki-latest-pages-articles.xml.bz2
 CORPUS      ?= /tmp/nugwiki_simple
 FIXTURE_OUT ?= /tmp/nugwiki_fixture
 
-CORE_SRCS := src/wiki.c src/layout.c
+CORE_SRCS := src/wiki.c src/layout.c src/prefs.c src/bookmarks.c
 APP_SRCS  := src/nugwiki.c $(CORE_SRCS)
-APP_HDRS  := src/wiki.h src/layout.h
+APP_HDRS  := src/wiki.h src/layout.h src/prefs.h src/bookmarks.h
 
 .PHONY: all radius app 68000 hda test pack-fixture pack-simple pack-hda pack-fixture-hda lookup clean
 

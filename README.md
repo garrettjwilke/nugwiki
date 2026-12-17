@@ -60,16 +60,21 @@ A previous image is saved as `HD10_home_directory.hda.bak` when the installer gr
 
 ## 3. Controls
 
+Main window (stays open): **Search** and **Bookmarks** tabs. Articles open in a separate window; closing the article returns to main.
+
 | Input | Action |
 |---|---|
-| Type (Search view) | Title prefix search |
-| Up / Down / Return | Select / open result |
-| Double-click result | Open article |
+| Type in Search | Edit query only (no search yet) |
+| Return | Search; Return again opens selected |
+| Up / Down | Move selection |
+| Double-click | Open article (with “Loading article…” popup) |
+| Bookmarks tab + Delete | Remove selected bookmark |
+| Cmd-D | Bookmark current article |
+| NugWiki > Settings… | Scroll lines + start tab (Search/Bookmarks) |
+| Click scrollbar arrows | Scroll by settings amount |
+| Space / `j` | Page down |
 | Click underlined link | Follow link |
-| Space / `j` | Next page |
-| Backspace / `k` | Previous page |
-| `b` / Cmd-B | Back |
-| `s` / Cmd-S | Search |
-| `d` / Cmd-D | Dark mode |
-| `1`–`4` | Font size |
-| File > Open Wiki… | Cycle known corpus paths |
+| `b` / Cmd-B | Back (or close article) |
+| Close article window | Return to main (app keeps running) |
+
+Prefs/bookmarks live under `/root/.config/nugwiki/`.
