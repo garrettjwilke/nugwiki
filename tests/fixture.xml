@@ -1,0 +1,53 @@
+<mediawiki>
+  <page>
+    <title>Alpha</title>
+    <ns>0</ns>
+    <id>1</id>
+    <revision>
+      <text xml:space="preserve">'''Alpha''' is the first letter.
+
+See also [[Beta]] and [[Gamma|the third letter]].
+
+== History ==
+It comes from Phoenician.
+</text>
+    </revision>
+  </page>
+  <page>
+    <title>Beta</title>
+    <ns>0</ns>
+    <id>2</id>
+    <revision>
+      <text xml:space="preserve">Beta follows [[Alpha]].
+
+{{Infobox|foo=bar}}
+
+A longer paragraph about beta particles and the Greek alphabet used in science.
+</text>
+    </revision>
+  </page>
+  <page>
+    <title>Gamma</title>
+    <ns>0</ns>
+    <id>3</id>
+    <revision>
+      <text xml:space="preserve">#REDIRECT [[Alpha]]</text>
+    </revision>
+  </page>
+  <page>
+    <title>Talk:Alpha</title>
+    <ns>1</ns>
+    <id>4</id>
+    <revision>
+      <text xml:space="preserve">This talk page should be skipped.</text>
+    </revision>
+  </page>
+  <page>
+    <title>Delta</title>
+    <ns>0</ns>
+    <id>5</id>
+    <revision>
+      <text xml:space="preserve">Delta is [[Beta|linked to beta]] and mentions [[Missing Page]].</text>
+    </revision>
+  </page>
+</mediawiki>

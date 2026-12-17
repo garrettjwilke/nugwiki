@@ -1,0 +1,90 @@
+/*
+ * Host-side NugWiki core tests (pack reader + layout).
+ * Usage: test_core /path/to/corpus
+ */
+#include "wiki.h"
+#include "layout.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+
+static void expect(int cond, const char *msg)
+{
+	if (!cond) {
+		fprintf(stderr, "FAIL: %s\n", msg);
+		fails++;
+	}
+}
+
+int main(int argc, char **argv)
+{
+	struct wiki_pack pack;
+	struct wiki_idx idx;
+	struct wiki_article art;
+	struct article_layout lay;
+	int i, n;
+	char title[WIKI_TITLE_MAX];
+
+	if (argc < 2) {
+		fprintf(stderr, "usage: %s CORPUS_DIR\n", argv[0]);
+		return 2;
+	}
+
+	wiki_pack_init(&pack);
+	expect(wiki_pack_open(&pack, argv[1]) == 0, "open pack");
+	expect(pack.meta.n_entries > 0, "entries > 0");
+	expect(pack.meta.n_shards >= 1, "shards >= 1");
+
+	n = wiki_find_title(&pack, "Alpha", &idx);
+	expect(n >= 0, "find Alpha");
+	expect(!(idx.flags & WIKI_IDX_REDIRECT), "Alpha not redirect");
+
+	wiki_article_init(&art);
+	expect(wiki_load_article(&pack, n, &art) == 0, "load Alpha");
+	expect(strstr(art.text, "first letter") != NULL, "Alpha body");
+	expect(art.nlinks >= 1, "Alpha has links");
+
+	layout_init(&lay);
+	expect(layout_wrap(&lay, &art, 40) == 0, "wrap Alpha");
+	expect(lay.nlines > 0, "wrapped lines");
+
+	/* Redirect Gamma -> Alpha */
+	{
+		int g = wiki_find_title(&pack, "Gamma", &idx);
+		expect(g >= 0, "find Gamma via redirect");
+		wiki_read_title(&pack, &idx, title, sizeof(title));
+		/* After redirect follow, entry is Alpha's body */
+		expect(wiki_load_article(&pack, g, &art) == 0, "load via Gamma");
+		expect(strstr(art.text, "first letter") != NULL, "Gamma->Alpha body");
+	}
+
+	/* Prefix search */
+	{
+		int lo = wiki_prefix_lower(&pack, "Be");
+		int found = 0;
+		for (i = lo; i < (int)pack.meta.n_entries && i < lo + 10; i++) {
+			wiki_read_entry(&pack, i, &idx);
+			wiki_read_title(&pack, &idx, title, sizeof(title));
+			if (strncmp(title, "Be", 2) == 0 || strncmp(title, "be", 2) == 0 ||
+			    (title[0] == 'B' && title[1] == 'e'))
+				found = 1;
+		}
+		expect(found, "prefix Be finds Beta");
+	}
+
+	expect(wiki_find_title(&pack, "NoSuchArticleXYZ", &idx) < 0, "missing title");
+
+	layout_free(&lay);
+	wiki_article_free(&art);
+	wiki_pack_close(&pack);
+
+	if (fails) {
+		fprintf(stderr, "%d failure(s)\n", fails);
+		return 1;
+	}
+	printf("ok\n");
+	return 0;
+}
