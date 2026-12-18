@@ -114,7 +114,8 @@ quits (and can save the session).
 | Click tab **x** | Close that tab (last tab → new Search) |
 | Tab strip **+** / Go → New Tab / Cmd-T | New Search/Bookmarks tab |
 | Drag tab | Reorder |
-| Click scrollbar arrows | Scroll by settings amount |
+| Click scrollbar arrows | Scroll by settings amount (text redraws after a short pause) |
+| Drag scrollbar thumb | Jump to a position (text redraws after release/short pause) |
 | Space / `j` | Page down |
 | Click underlined link | Follow link (replaces focused tab) |
 | Cmd or Option+click link | Open link in a new tab |

@@ -14,6 +14,9 @@
 #define SESS_HFS    "@0:NugPrefs:nugwiki Session"
 #define SESS_BUF    8192
 
+/* Large shared I/O buffer kept in BSS, not on the app's small stack. */
+static char sess_buf[SESS_BUF];
+
 void session_clear(struct session_state *s)
 {
 	memset(s, 0, sizeof(*s));
@@ -129,7 +132,7 @@ static int parse_buf(struct session_state *s, char *buf)
 
 static void load_hfs(struct session_state *s, int *ok)
 {
-	char buf[SESS_BUF];
+	char *buf = sess_buf;
 	int fd, n = 0;
 
 	*ok = -1;
@@ -138,7 +141,7 @@ static void load_hfs(struct session_state *s, int *ok)
 		return;
 	fd = open(SESS_TMP, O_RDONLY);
 	if (fd >= 0) {
-		n = (int)read(fd, buf, sizeof(buf) - 1);
+		n = (int)read(fd, buf, sizeof(sess_buf) - 1);
 		close(fd);
 	}
 	unlink(SESS_TMP);
@@ -151,8 +154,10 @@ static void load_hfs(struct session_state *s, int *ok)
 
 void session_remove(void)
 {
-	if (prefs_home_ok())
+	if (prefs_home_ok()) {
 		unlink(CFG_SESSION);
+		return;
+	}
 	/* Best-effort clear of apps-disk copy; no flush here (Settings
 	 * already flushed prefs if Home was unavailable). */
 	nug_disk("x\t" SESS_HFS, NULL, NULL);
@@ -160,14 +165,14 @@ void session_remove(void)
 
 int session_load(struct session_state *s)
 {
-	char buf[SESS_BUF];
+	char *buf = sess_buf;
 	int fd, n, ok = -1;
 
 	session_clear(s);
 	if (prefs_home_ok()) {
 		fd = open(CFG_SESSION, O_RDONLY);
 		if (fd >= 0) {
-			n = (int)read(fd, buf, sizeof(buf) - 1);
+			n = (int)read(fd, buf, sizeof(sess_buf) - 1);
 			close(fd);
 			if (n < 0)
 				n = 0;
@@ -354,11 +359,11 @@ static int save_hfs(const char *buf, int n)
 
 int session_save(const struct session_state *s)
 {
-	char buf[SESS_BUF];
+	char *buf = sess_buf;
 	int n;
 
-	n = format_session(s, buf, (int)sizeof(buf));
-	if (n <= 0 || n >= (int)sizeof(buf) - 1)
+	n = format_session(s, buf, (int)sizeof(sess_buf));
+	if (n <= 0 || n >= (int)sizeof(sess_buf) - 1)
 		return -1;
 	/* Quit / Settings only call this — fsync Home, or flush apps disk. */
 	if (prefs_home_ok())

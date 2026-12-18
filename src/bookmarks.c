@@ -13,6 +13,9 @@
 #define BM_TMP    "/tmp/.nugwiki-bm"
 #define BM_HFS    "@0:NugPrefs:nugwiki Bookmarks"
 
+/* Large shared I/O buffer kept in BSS, not on the app's small stack. */
+static char bm_buf[4096];
+
 static void parse_buf(struct bookmarks *b, char *buf)
 {
 	char *p, *e, *next;
@@ -44,7 +47,7 @@ static void parse_buf(struct bookmarks *b, char *buf)
 
 static void load_hfs(struct bookmarks *b)
 {
-	char buf[4096];
+	char *buf = bm_buf;
 	int fd, n = 0;
 
 	unlink(BM_TMP);
@@ -52,7 +55,7 @@ static void load_hfs(struct bookmarks *b)
 		return;
 	fd = open(BM_TMP, O_RDONLY);
 	if (fd >= 0) {
-		n = (int)read(fd, buf, sizeof(buf) - 1);
+		n = (int)read(fd, buf, sizeof(bm_buf) - 1);
 		close(fd);
 	}
 	unlink(BM_TMP);
@@ -64,14 +67,14 @@ static void load_hfs(struct bookmarks *b)
 
 void bm_load(struct bookmarks *b)
 {
-	char buf[4096];
+	char *buf = bm_buf;
 	int fd, n;
 
 	memset(b, 0, sizeof(*b));
 	if (prefs_home_ok()) {
 		fd = open(CFG_BM, O_RDONLY);
 		if (fd >= 0) {
-			n = (int)read(fd, buf, sizeof(buf) - 1);
+			n = (int)read(fd, buf, sizeof(bm_buf) - 1);
 			close(fd);
 			if (n < 0)
 				n = 0;
@@ -119,11 +122,11 @@ static int format_bm(struct bookmarks *b, char *buf, int bufsz)
 
 static int save_linux(struct bookmarks *b)
 {
-	char buf[4096];
+	char *buf = bm_buf;
 	int fd, l;
 
 	prefs_cfg_dir();
-	l = format_bm(b, buf, (int)sizeof(buf));
+	l = format_bm(b, buf, (int)sizeof(bm_buf));
 	fd = open(CFG_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0)
 		return -1;
@@ -144,10 +147,10 @@ static int save_linux(struct bookmarks *b)
 
 static int save_hfs(struct bookmarks *b)
 {
-	char buf[4096];
+	char *buf = bm_buf;
 	int fd, l;
 
-	l = format_bm(b, buf, (int)sizeof(buf));
+	l = format_bm(b, buf, (int)sizeof(bm_buf));
 	fd = open(BM_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	if (fd < 0)
 		return -1;

@@ -75,6 +75,7 @@ enum { H_NONE, H_UP, H_DN, H_PUP, H_PDN, H_THUMB };
 #define ART_TAB_H 20
 #define ROW_H     16
 #define PAGE_KEEP 2
+#define SCROLL_DELAY_MS 300
 #define DIV_W     4
 #define PANE_MIN  120
 #define ART_TAB_MAX SESSION_TAB_MAX
@@ -104,7 +105,9 @@ struct art_pane {
 	struct wiki_article art;
 	struct article_layout lay;
 	int tab; /* index into tabs[], or -1 */
-	int top_line;
+	int top_line;      /* rendered top line */
+	int target_line;   /* scrollbar preview target (while scroll_pending) */
+	int scroll_pending;
 	int loaded;
 };
 
@@ -124,6 +127,11 @@ static int div_pct = 50;
 static int tab_drag = -1;
 static int tab_hit_ti = -1; /* for TAB_HIT_CLOSE */
 static int div_drag;
+static int sb_drag_pane = -1; /* pane whose scrollbar thumb is being dragged */
+static int sb_drag_grab;      /* pointer y offset inside the thumb */
+static int home_scroll_pending;
+static int home_scroll_target;
+static long long scroll_due_ms;
 
 static int art_win = -1, bwin = -1, swin = -1;
 static int art_ww = 460, art_wh = 290;
@@ -154,6 +162,7 @@ static int sw_held = -1;
 static const int sw_scroll_opts[] = { 6, 8, 10, 12 };
 
 static void draw_article(void);
+static void draw_scroll_preview(int pi);
 static void ensure_art_window(void);
 static void update_art_pointers(void);
 static void maybe_save_session(void);
@@ -236,6 +245,85 @@ static int dark_mode(void)
 static struct art_pane *fpane(void)
 {
 	return &panes[focus_pane];
+}
+
+/* ---- deferred scrolling ----
+ * Scrolling input moves the scrollbar and status line at once, but leaves
+ * the page text alone until there has been no input for SCROLL_DELAY_MS.
+ * That keeps scrolling to a far-off spot cheap on the 68k.
+ */
+
+static int pane_disp_top(const struct art_pane *pn)
+{
+	return pn->scroll_pending ? pn->target_line : pn->top_line;
+}
+
+static int home_disp_top(void)
+{
+	return home_scroll_pending ? home_scroll_target : list_top;
+}
+
+static int scroll_any_pending(void)
+{
+	int p;
+
+	if (home_scroll_pending)
+		return 1;
+	for (p = 0; p < 2; p++)
+		if (panes[p].scroll_pending)
+			return 1;
+	return 0;
+}
+
+static long long now_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void scroll_arm_timer(void)
+{
+	scroll_due_ms = now_ms() + SCROLL_DELAY_MS;
+}
+
+/* Apply pending scroll positions without drawing.  Returns 1 if any
+ * rendered position changed. */
+static int scroll_flush_pending(void)
+{
+	int p, changed = 0;
+
+	for (p = 0; p < 2; p++) {
+		struct art_pane *pn = &panes[p];
+
+		if (!pn->scroll_pending)
+			continue;
+		if (pn->loaded && pn->target_line != pn->top_line) {
+			pn->top_line = pn->target_line;
+			changed = 1;
+		}
+		pn->scroll_pending = 0;
+		pn->target_line = pn->top_line;
+		if (pn->loaded && pn->tab >= 0 && pn->tab < ntabs)
+			tabs[pn->tab].scroll_off =
+				layout_offset_for_line(&pn->lay, pn->top_line);
+	}
+	if (home_scroll_pending) {
+		if (home_scroll_target != list_top) {
+			list_top = home_scroll_target;
+			changed = 1;
+		}
+		home_scroll_pending = 0;
+		home_scroll_target = list_top;
+	}
+	return changed;
+}
+
+static void scroll_commit_now(void)
+{
+	if (scroll_flush_pending())
+		draw_article();
 }
 
 /* ---- busy popup ---- */
@@ -410,6 +498,8 @@ static void run_search(void)
 	nmatch = 0;
 	sel_match = 0;
 	list_top = 0;
+	home_scroll_pending = 0;
+	home_scroll_target = 0;
 	searched = 1;
 	if (!pack_open || query_len == 0) {
 		set_status(query_len ? "No corpus" : "Type a title, then Return");
@@ -689,6 +779,7 @@ static void maybe_save_session(void)
 	 * flag is merely unset (e.g. prefs failed to load). */
 	if (!prefs.save_tabs)
 		return;
+	(void)scroll_flush_pending();
 	if (ntabs <= 0) {
 		session_remove();
 		return;
@@ -721,13 +812,16 @@ static void unload_pane(int pi)
 {
 	struct art_pane *pn = &panes[pi];
 	if (pn->loaded && pn->tab >= 0 && pn->tab < ntabs)
-		tabs[pn->tab].scroll_off = layout_offset_for_line(&pn->lay, pn->top_line);
+		tabs[pn->tab].scroll_off =
+			layout_offset_for_line(&pn->lay, pane_disp_top(pn));
 	wiki_article_free(&pn->art);
 	wiki_article_init(&pn->art);
 	layout_free(&pn->lay);
 	layout_init(&pn->lay);
 	pn->loaded = 0;
 	pn->top_line = 0;
+	pn->target_line = 0;
+	pn->scroll_pending = 0;
 }
 
 static int resolve_entry(int entry, struct wiki_idx *e_out, char *tbuf)
@@ -779,6 +873,8 @@ static int load_pane_tab(int pi, int ti)
 			unload_pane(pi);
 		pn->tab = ti;
 		pn->loaded = 0;
+		pn->target_line = 0;
+		pn->scroll_pending = 0;
 		busy_end();
 		return 0;
 	}
@@ -817,6 +913,8 @@ static int load_pane_tab(int pi, int ti)
 		if (pn->top_line < 0)
 			pn->top_line = 0;
 	}
+	pn->target_line = pn->top_line;
+	pn->scroll_pending = 0;
 	busy_end();
 	return 0;
 }
@@ -827,7 +925,7 @@ static void rewrap_pane(int pi)
 	uint32_t off;
 	if (!pn->loaded)
 		return;
-	off = layout_offset_for_line(&pn->lay, pn->top_line);
+	off = layout_offset_for_line(&pn->lay, pane_disp_top(pn));
 	layout_wrap(&pn->lay, &pn->art, pane_cols(pi));
 	pn->top_line = layout_line_for_offset(&pn->lay, off);
 	{
@@ -837,12 +935,15 @@ static void rewrap_pane(int pi)
 		if (pn->top_line < 0)
 			pn->top_line = 0;
 	}
+	pn->target_line = pn->top_line;
+	pn->scroll_pending = 0;
 	if (pn->tab >= 0 && pn->tab < ntabs)
 		tabs[pn->tab].scroll_off = off;
 }
 
 static void rewrap_all(void)
 {
+	(void)scroll_flush_pending();
 	rewrap_pane(0);
 	if (split_on)
 		rewrap_pane(1);
@@ -955,6 +1056,7 @@ static void close_tab_at(int ti)
 
 	if (ti < 0 || ti >= ntabs)
 		return;
+	(void)scroll_flush_pending();
 	for (p = 0; p < 2; p++) {
 		if (panes[p].tab == ti)
 			unload_pane(p);
@@ -1006,6 +1108,7 @@ static void switch_tab(int ti)
 	int other;
 	if (ti < 0 || ti >= ntabs)
 		return;
+	(void)scroll_flush_pending();
 	other = 1 - focus_pane;
 	if (split_on && panes[other].tab == ti) {
 		/* Swap focus to the pane already showing it */
@@ -1032,6 +1135,7 @@ static void go_back(void)
 	struct art_tab *t;
 	int prev;
 
+	(void)scroll_flush_pending();
 	if (pn->tab < 0 || pn->tab >= ntabs) {
 		open_home_tab();
 		return;
@@ -1088,6 +1192,7 @@ static void go_random(void)
 
 static void toggle_split(void)
 {
+	(void)scroll_flush_pending();
 	if (!split_on) {
 		if (ntabs < 1) {
 			set_status("Open an article first");
@@ -1254,6 +1359,7 @@ static void focus_nav(int subtab)
 {
 	int i;
 
+	(void)scroll_flush_pending();
 	main_tab = (subtab == TAB_BOOKMARKS) ? TAB_BOOKMARKS : TAB_SEARCH;
 	sel_match = 0;
 	list_top = 0;
@@ -1369,6 +1475,7 @@ static void open_home_tab(void)
 {
 	int ti, pi;
 
+	(void)scroll_flush_pending();
 	if (ntabs >= ART_TAB_MAX) {
 		set_status("Too many tabs (max 8)");
 		draw_article();
@@ -1406,6 +1513,30 @@ static int home_list_rows(int pi)
 	h = (y1 - y0) - TAB_H - 8;
 	rows = h / ROW_H;
 	return rows > 1 ? rows : 1;
+}
+
+static void draw_scrollbar_for_pane(int pi)
+{
+	struct art_pane *pn = &panes[pi];
+	int x0, y0, x1, y1, rows, vis, nitems, top;
+
+	if (pi == 1 && !split_on)
+		return;
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	if (is_home_tab(pn->tab)) {
+		rows = home_list_rows(pi);
+		nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
+		vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
+		top = home_disp_top();
+		draw_scrollbar(art_win, x1, art_wh, y0 + TAB_H,
+			       nitems > 0 ? nitems : 1, vis > 0 ? vis : 1, top);
+		return;
+	}
+	if (!pn->loaded)
+		return;
+	rows = pane_rows(pi);
+	draw_scrollbar(art_win, x1, art_wh, y0, pn->lay.nlines, rows,
+		       pane_disp_top(pn));
 }
 
 static void draw_home_pane(int pi)
@@ -1463,8 +1594,7 @@ static void draw_home_pane(int pi)
 			nug_text(art_win, x0 + MX, y0 + TAB_H + ROW_H + 12, NUG_SYSTEM, tc,
 				 "Type a title, then press Return.", 32);
 		}
-		draw_scrollbar(art_win, x1, art_wh, y0 + TAB_H,
-			       nitems > 0 ? nitems : 1, vis > 0 ? vis : 1, list_top);
+		draw_scrollbar_for_pane(pi);
 	} else {
 		nitems = bms.n;
 		vis = rows;
@@ -1483,8 +1613,7 @@ static void draw_home_pane(int pi)
 			nug_text(art_win, x0 + MX, y0 + TAB_H + 12, NUG_SYSTEM, tc,
 				 "No bookmarks yet. Cmd-D while reading.", 38);
 		}
-		draw_scrollbar(art_win, x1, art_wh, y0 + TAB_H,
-			       nitems > 0 ? nitems : 1, vis > 0 ? vis : 1, list_top);
+		draw_scrollbar_for_pane(pi);
 	}
 	if (pi == focus_pane)
 		nug_frame(art_win, x0, y0, x1, y1);
@@ -1556,24 +1685,58 @@ static void draw_pane_content(int pi)
 
 	nug_fill(art_win, x0, y0, x1, y1, dark_mode() ? NUG_BLACK : NUG_WHITE);
 	nug_bits(art_win, ox, oy, text_w, text_h, page_bm, NUG_COPY);
-	/* scrollbar for this pane: fake W as x1 relative */
-	{
-		int local_w = x1 - x0;
-		/* draw_scrollbar uses W - SBW; temporarily draw into pane */
-		int save_chrome = chrome_bot;
-		/* Manual scrollbar in pane coordinates by temporarily
-		 * adjusting — use a clipped approach: draw at art_win with
-		 * x0 offset via fill math. */
-		draw_scrollbar(art_win, x1, art_wh, y0, pn->lay.nlines, rows, pn->top_line);
-		/* draw_scrollbar puts bar at W-SBW..W; we passed x1 as W so bar
-		 * is at x1-SBW — correct for the pane. But it also fills y1 using
-		 * art_wh - chrome_bot which matches pane y1. Good. */
-		(void)local_w;
-		(void)save_chrome;
-	}
+	draw_scrollbar_for_pane(pi);
 	if (pi == focus_pane) {
 		nug_frame(art_win, x0, y0, x1, y1);
 	}
+}
+
+static void update_status_text(void)
+{
+	struct art_pane *pn = fpane();
+	char buf[96], nbuf[16];
+
+	buf[0] = '\0';
+	if (is_home_tab(pn->tab)) {
+		if (main_tab == TAB_SEARCH) {
+			if (searched) {
+				fmt_uint(nbuf, (unsigned long)nmatch);
+				scat(buf, nbuf);
+				scat(buf, " matches");
+			} else {
+				scat(buf, "Type a title, then Return");
+			}
+		} else {
+			fmt_uint(nbuf, (unsigned long)bms.n);
+			scat(buf, nbuf);
+			scat(buf, " bookmarks");
+		}
+	} else if (pn->loaded && pn->tab >= 0 && pn->tab < ntabs) {
+		scat(buf, tabs[pn->tab].title);
+		scat(buf, "  ");
+		fmt_uint(nbuf, (unsigned long)(pane_disp_top(pn) + 1));
+		scat(buf, nbuf);
+		scat(buf, "/");
+		fmt_uint(nbuf, (unsigned long)(pn->lay.nlines > 0 ? pn->lay.nlines : 1));
+		scat(buf, nbuf);
+	} else {
+		scat(buf, "NugWiki");
+	}
+	set_status(buf);
+}
+
+/* Cheap redraw while a scroll is pending: only the scrollbar and status
+ * line move; page text stays as it was until the idle timer fires. */
+static void draw_scroll_preview(int pi)
+{
+	if (art_win < 0)
+		return;
+	if (pi != 0 && !split_on)
+		return;
+	draw_scrollbar_for_pane(pi);
+	update_status_text();
+	draw_status_bar(art_win, art_ww, art_wh);
+	nug_show();
 }
 
 static void draw_article(void)
@@ -1590,37 +1753,7 @@ static void draw_article(void)
 		nug_fill(art_win, mid + 1, content_top(), mid + 2, art_wh - chrome_bot, NUG_BLACK);
 		draw_pane_content(1);
 	}
-	{
-		struct art_pane *pn = fpane();
-		char buf[96], nbuf[16];
-		buf[0] = '\0';
-		if (is_home_tab(pn->tab)) {
-			if (main_tab == TAB_SEARCH) {
-				if (searched) {
-					fmt_uint(nbuf, (unsigned long)nmatch);
-					scat(buf, nbuf);
-					scat(buf, " matches");
-				} else {
-					scat(buf, "Type a title, then Return");
-				}
-			} else {
-				fmt_uint(nbuf, (unsigned long)bms.n);
-				scat(buf, nbuf);
-				scat(buf, " bookmarks");
-			}
-		} else if (pn->loaded && pn->tab >= 0 && pn->tab < ntabs) {
-			scat(buf, tabs[pn->tab].title);
-			scat(buf, "  ");
-			fmt_uint(nbuf, (unsigned long)(pn->top_line + 1));
-			scat(buf, nbuf);
-			scat(buf, "/");
-			fmt_uint(nbuf, (unsigned long)(pn->lay.nlines > 0 ? pn->lay.nlines : 1));
-			scat(buf, nbuf);
-		} else {
-			scat(buf, "NugWiki");
-		}
-		set_status(buf);
-	}
+	update_status_text();
 	draw_status_bar(art_win, art_ww, art_wh);
 	update_art_pointers();
 	nug_show();
@@ -1688,22 +1821,76 @@ static void update_art_pointers(void)
 	nug_pointer_areas(art_win, areas, n);
 }
 
+static void pane_scroll_to(int pi, int top)
+{
+	struct art_pane *pn = &panes[pi];
+	int rows, max_top, old_disp, old_pending, new_disp;
+
+	if (!pn->loaded)
+		return;
+	rows = pane_rows(pi);
+	max_top = pn->lay.nlines > rows ? pn->lay.nlines - rows : 0;
+	if (top < 0)
+		top = 0;
+	if (top > max_top)
+		top = max_top;
+
+	old_disp = pane_disp_top(pn);
+	old_pending = pn->scroll_pending;
+	if (top == pn->top_line) {
+		pn->scroll_pending = 0;
+		pn->target_line = pn->top_line;
+	} else {
+		pn->scroll_pending = 1;
+		pn->target_line = top;
+	}
+	new_disp = pane_disp_top(pn);
+	if (pn->tab >= 0 && pn->tab < ntabs)
+		tabs[pn->tab].scroll_off =
+			layout_offset_for_line(&pn->lay, new_disp);
+	if (old_disp != new_disp || old_pending != pn->scroll_pending)
+		draw_scroll_preview(pi);
+	if (scroll_any_pending())
+		scroll_arm_timer();
+}
+
+static void home_scroll_to(int pi, int top)
+{
+	int rows = home_list_rows(pi);
+	int nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
+	int vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
+	int max_top, old_disp, old_pending, new_disp;
+
+	if (vis < 1)
+		vis = 1;
+	max_top = nitems > vis ? nitems - vis : 0;
+	if (top < 0)
+		top = 0;
+	if (top > max_top)
+		top = max_top;
+
+	old_disp = home_disp_top();
+	old_pending = home_scroll_pending;
+	if (top == list_top) {
+		home_scroll_pending = 0;
+		home_scroll_target = list_top;
+	} else {
+		home_scroll_pending = 1;
+		home_scroll_target = top;
+	}
+	new_disp = home_disp_top();
+	if (old_disp != new_disp || old_pending != home_scroll_pending)
+		draw_scroll_preview(pi);
+	if (scroll_any_pending())
+		scroll_arm_timer();
+}
+
 static void art_scroll_by(int delta)
 {
 	struct art_pane *pn = fpane();
-	int rows = pane_rows(focus_pane);
 	if (!pn->loaded)
 		return;
-	pn->top_line += delta;
-	if (pn->top_line < 0)
-		pn->top_line = 0;
-	if (pn->lay.nlines <= rows)
-		pn->top_line = 0;
-	else if (pn->top_line > pn->lay.nlines - rows)
-		pn->top_line = pn->lay.nlines - rows;
-	if (pn->tab >= 0 && pn->tab < ntabs)
-		tabs[pn->tab].scroll_off = layout_offset_for_line(&pn->lay, pn->top_line);
-	draw_article();
+	pane_scroll_to(focus_pane, pane_disp_top(pn) + delta);
 }
 
 static void art_scroll_page(int dir)
@@ -1891,6 +2078,7 @@ static void settings_open(void)
 static void settings_apply(void)
 {
 	int font_changed = (prefs.font != sw_font_pick);
+	(void)scroll_flush_pending();
 	prefs.scroll_lines = sw_scroll_pick;
 	prefs.start_tab = sw_start_pick;
 	prefs.link_click = sw_link_pick;
@@ -2031,12 +2219,15 @@ static void main_open_selected(int from_home)
 
 	if (main_tab == TAB_SEARCH) {
 		if (searched && nmatch > 0 && sel_match < nmatch) {
+			home_scroll_pending = 0;
 			busy_show("Loading article: ", match_title[sel_match]);
 			open_entry(match_idx[sel_match], 0, as_new);
 		}
 	} else {
-		if (bms.n > 0 && sel_match < bms.n)
+		if (bms.n > 0 && sel_match < bms.n) {
+			home_scroll_pending = 0;
 			open_title(bms.item[sel_match].title, 0, as_new);
+		}
 	}
 }
 
@@ -2066,15 +2257,17 @@ static void handle_key_art(const char *k, int n)
 			return;
 		}
 	}
-	switch (k[0]) {
-	case ' ':
-	case 'j':
+	if (k[0] == ' ' || k[0] == 'j') {
 		art_scroll_page(1);
-		break;
-	case 'k':
-	case 8:
+		return;
+	}
+	if (k[0] == 'k' || k[0] == 8) {
 		art_scroll_page(-1);
-		break;
+		return;
+	}
+	if (scroll_any_pending())
+		scroll_commit_now();
+	switch (k[0]) {
 	case 'b':
 	case 'B':
 		go_back();
@@ -2106,28 +2299,19 @@ static void handle_key_art(const char *k, int n)
 
 static void home_list_scroll(int pi, int delta)
 {
-	int rows = home_list_rows(pi);
-	int nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
-	int vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
-
-	list_top += delta;
-	if (list_top < 0)
-		list_top = 0;
-	if (nitems <= vis)
-		list_top = 0;
-	else if (list_top > nitems - vis)
-		list_top = nitems - vis;
-	draw_article();
+	home_scroll_to(pi, home_disp_top() + delta);
 }
 
 static void on_click_home(int pi, int x, int y, int clicks)
 {
-	int x0, y0, x1, y1, tw1, tw2, rows, vis, nitems;
+	int x0, y0, x1, y1, tw1, tw2, rows, vis, nitems, had_pending;
 
 	pane_rect(pi, &x0, &y0, &x1, &y1);
 	tw1 = nug_text_w(NUG_SYSTEM, "Search", 6) + 24;
 	tw2 = nug_text_w(NUG_SYSTEM, "Bookmarks", 9) + 24;
 	if (y >= y0 && y < y0 + TAB_H) {
+		had_pending = home_scroll_pending;
+		home_scroll_pending = 0;
 		if (x >= x0 + 4 && x < x0 + 4 + tw1) {
 			main_tab = TAB_SEARCH;
 			sel_match = 0;
@@ -2138,14 +2322,20 @@ static void on_click_home(int pi, int x, int y, int clicks)
 			sel_match = 0;
 			list_top = 0;
 			draw_article();
+		} else if (had_pending) {
+			draw_article();
 		}
 		return;
 	}
 	rows = home_list_rows(pi);
 	vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
+	if (vis < 1)
+		vis = 1;
 	nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
 	if (x >= x1 - SBW && x < x1) {
-		int hit = bar_hit(y, art_wh, y0 + TAB_H, nitems > 0 ? nitems : 1, vis, list_top);
+		int top = home_disp_top();
+		int bar_y0 = y0 + TAB_H;
+		int hit = bar_hit(y, art_wh, bar_y0, nitems > 0 ? nitems : 1, vis, top);
 		if (hit == H_UP)
 			home_list_scroll(pi, -prefs.scroll_lines);
 		else if (hit == H_DN)
@@ -2154,8 +2344,20 @@ static void on_click_home(int pi, int x, int y, int clicks)
 			home_list_scroll(pi, -(vis > 1 ? vis - 1 : 1));
 		else if (hit == H_PDN)
 			home_list_scroll(pi, vis > 1 ? vis - 1 : 1);
+		else if (hit == H_THUMB) {
+			int ty = bar_thumb_y(art_wh, bar_y0,
+					     nitems > 0 ? nitems : 1, vis, top);
+			if (ty >= 0) {
+				sb_drag_pane = pi;
+				sb_drag_grab = y - ty;
+				tab_drag = -1;
+				div_drag = 0;
+			}
+		}
 		return;
 	}
+	had_pending = home_scroll_pending;
+	home_scroll_pending = 0;
 	{
 		int row;
 		if (main_tab == TAB_SEARCH)
@@ -2168,6 +2370,8 @@ static void on_click_home(int pi, int x, int y, int clicks)
 				main_open_selected(1);
 			else
 				draw_article();
+		} else if (had_pending) {
+			draw_article();
 		}
 	}
 }
@@ -2178,6 +2382,8 @@ static void handle_key_home(const char *k, int n)
 
 	if (n <= 0)
 		return;
+	if (scroll_any_pending())
+		scroll_commit_now();
 	rows = home_list_rows(focus_pane);
 	vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
 	nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
@@ -2259,7 +2465,10 @@ static void on_click_art(int x, int y, int clicks)
 		return;
 
 	if (y < content_top() && ntabs > 0) {
-		int hit = tab_hit_test(x, y);
+		int hit;
+		if (scroll_any_pending())
+			scroll_commit_now();
+		hit = tab_hit_test(x, y);
 		if (hit == TAB_HIT_PLUS) {
 			open_home_tab();
 			return;
@@ -2281,6 +2490,8 @@ static void on_click_art(int x, int y, int clicks)
 	if (split_on) {
 		int mid = split_x();
 		if (x >= mid && x < mid + DIV_W) {
+			if (scroll_any_pending())
+				scroll_commit_now();
 			div_drag = 1;
 			return;
 		}
@@ -2298,9 +2509,9 @@ static void on_click_art(int x, int y, int clicks)
 
 	if (x >= x1 - SBW && x < x1) {
 		int rows = pane_rows(pi);
+		int top = pn->loaded ? pane_disp_top(pn) : 0;
 		int hit = bar_hit(y, art_wh, y0,
-				  pn->loaded ? pn->lay.nlines : 1, rows,
-				  pn->loaded ? pn->top_line : 0);
+				  pn->loaded ? pn->lay.nlines : 1, rows, top);
 		if (hit == H_UP)
 			art_scroll_by(-prefs.scroll_lines);
 		else if (hit == H_DN)
@@ -2309,6 +2520,15 @@ static void on_click_art(int x, int y, int clicks)
 			art_scroll_page(-1);
 		else if (hit == H_PDN)
 			art_scroll_page(1);
+		else if (hit == H_THUMB && pn->loaded) {
+			int ty = bar_thumb_y(art_wh, y0, pn->lay.nlines, rows, top);
+			if (ty >= 0) {
+				sb_drag_pane = pi;
+				sb_drag_grab = y - ty;
+				tab_drag = -1;
+				div_drag = 0;
+			}
+		}
 		return;
 	}
 
@@ -2336,6 +2556,55 @@ static void on_click_art(int x, int y, int clicks)
 
 static void on_drag_art(int x, int y)
 {
+	if (sb_drag_pane >= 0) {
+		int pi = sb_drag_pane;
+		struct art_pane *pn = &panes[pi];
+		int x0, y0, x1, y1, bar_y0, y1bar, track, max_top, pos;
+		long num;
+
+		pane_rect(pi, &x0, &y0, &x1, &y1);
+		y1bar = art_wh - chrome_bot;
+		if (is_home_tab(pn->tab)) {
+			int rows = home_list_rows(pi);
+			int nitems = (main_tab == TAB_SEARCH) ?
+				(searched ? nmatch : 0) : bms.n;
+			int vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
+
+			if (vis < 1)
+				vis = 1;
+			bar_y0 = y0 + TAB_H;
+			max_top = nitems > vis ? nitems - vis : 0;
+			track = y1bar - bar_y0 - 3 * SBW;
+			if (max_top > 0 && track > 0) {
+				num = (long)(y - sb_drag_grab - (bar_y0 + SBW)) *
+				      max_top;
+				pos = (int)((num + track / 2) / track);
+				if (pos < 0)
+					pos = 0;
+				if (pos > max_top)
+					pos = max_top;
+				home_scroll_to(pi, pos);
+			}
+		} else if (pn->loaded) {
+			int rows = pane_rows(pi);
+
+			bar_y0 = y0;
+			max_top = pn->lay.nlines > rows ?
+				pn->lay.nlines - rows : 0;
+			track = y1bar - bar_y0 - 3 * SBW;
+			if (max_top > 0 && track > 0) {
+				num = (long)(y - sb_drag_grab - (bar_y0 + SBW)) *
+				      max_top;
+				pos = (int)((num + track / 2) / track);
+				if (pos < 0)
+					pos = 0;
+				if (pos > max_top)
+					pos = max_top;
+				pane_scroll_to(pi, pos);
+			}
+		}
+		return;
+	}
 	if (tab_drag >= 0 && ntabs > 1) {
 		int hit = tab_hit_test(x, y);
 		int to = (hit >= 0) ? hit : TAB_HIT_NONE;
@@ -2362,8 +2631,11 @@ static void on_drag_art(int x, int y)
 
 static void on_up_art(void)
 {
+	sb_drag_pane = -1;
 	tab_drag = -1;
 	div_drag = 0;
+	if (scroll_any_pending())
+		scroll_arm_timer();
 }
 
 /* ---- menus ---- */
@@ -2374,7 +2646,9 @@ static void menu_open_corpus(void)
 		"/root/nugwiki", "/tmp/nugwiki", "/tmp/nugwiki_fixture", NULL
 	};
 	static int which;
-	const char *p = paths[which];
+	const char *p;
+	(void)scroll_flush_pending();
+	p = paths[which];
 	which++;
 	if (!paths[which])
 		which = 0;
@@ -2464,6 +2738,8 @@ static void setup_menus(void)
 		"Plain link click replaces the current tab.\n"
 		"Click x on a tab to close it.\n"
 		"Drag tabs to reorder.\n"
+		"Drag the scrollbar thumb to scroll;\n"
+		"the page redraws after a short pause.\n"
 		"\n"
 		"Settings: Save tabs on quit restores your\n"
 		"session next launch.\n"
@@ -2473,6 +2749,8 @@ static void setup_menus(void)
 
 static void on_menu(int id)
 {
+	if (scroll_any_pending())
+		scroll_commit_now();
 	switch (id) {
 	case M_OPEN:
 		menu_open_corpus();
@@ -2554,7 +2832,22 @@ int main(void)
 		draw_article();
 	}
 
-	while (nug_event(&e, -1) >= 0) {
+	for (;;) {
+		int r, tmo = -1;
+
+		if (scroll_any_pending() && sb_drag_pane < 0) {
+			long long rem = scroll_due_ms - now_ms();
+			tmo = rem > 0 ? (int)rem : 0;
+		}
+		r = nug_event(&e, tmo);
+		if (r < 0)
+			break;
+		if (r == 0) {
+			if (scroll_any_pending() && sb_drag_pane < 0 &&
+			    now_ms() >= scroll_due_ms)
+				scroll_commit_now();
+			continue;
+		}
 		if (e.type == NUG_MENU) {
 			if (e.x == NUG_MQUIT || e.x == 0xfe)
 				goto done;
@@ -2595,6 +2888,7 @@ int main(void)
 		}
 	}
 done:
+	(void)scroll_flush_pending();
 	maybe_save_session();
 	busy_end();
 	settings_close();
