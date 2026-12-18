@@ -105,6 +105,40 @@ int main(int argc, char **argv)
 		expect(found, "prefix Be finds Beta");
 	}
 
+	/* Verify strict ascending sort order across the whole index */
+	{
+		char prev[WIKI_TITLE_MAX];
+		int prev_len = 0;
+		for (i = 0; i < (int)pack.meta.n_entries; i++) {
+			int tlen;
+			expect(wiki_read_entry(&pack, i, &idx) == 0, "read entry in order");
+			tlen = wiki_read_title(&pack, &idx, title, sizeof(title));
+			expect(tlen > 0, "non-empty title");
+			if (i > 0) {
+				expect(wiki_title_cmp(prev, prev_len, title, tlen) < 0,
+				       "titles.idx strictly sorted");
+			}
+			memcpy(prev, title, (size_t)tlen + 1);
+			prev_len = tlen;
+		}
+	}
+
+	/* Diacritic title Arigatō -> ASCII Arigato must be findable via binary search */
+	{
+		int a = wiki_find_title(&pack, "Arigato", &idx);
+		expect(a >= 0, "find Arigato");
+		expect(wiki_load_article(&pack, a, &art) == 0, "load Arigato");
+		expect(strstr(art.text, "macron") != NULL, "Arigato body");
+	}
+
+	/* Self-closing <ref /> inside {{Infobox}} must not eat article body */
+	{
+		int ny = wiki_find_title(&pack, "New York (state)", &idx);
+		expect(ny >= 0, "find New York (state)");
+		expect(wiki_load_article(&pack, ny, &art) == 0, "load New York (state)");
+		expect(strstr(art.text, "Northeastern United States") != NULL, "New York (state) body");
+	}
+
 	expect(wiki_find_title(&pack, "NoSuchArticleXYZ", &idx) < 0, "missing title");
 
 	layout_free(&lay);

@@ -75,4 +75,43 @@ A longer paragraph about beta particles and the Greek alphabet used in science.
       <text xml:space="preserve">#REDIRECT [[Alpha]]</text>
     </revision>
   </page>
+  <!-- Case-variant redirect sorting before real article must not clobber Alpha. -->
+  <page>
+    <title>ALPHA</title>
+    <ns>0</ns>
+    <id>9</id>
+    <revision>
+      <text xml:space="preserve">#REDIRECT [[Alpha]]</text>
+    </revision>
+  </page>
+  <!-- Diacritic titles must sort by ASCII key matching wiki_title_cmp. -->
+  <page>
+    <title>Arigatou</title>
+    <ns>0</ns>
+    <id>10</id>
+    <revision>
+      <text xml:space="preserve">Arigatou is spelled with a trailing u.</text>
+    </revision>
+  </page>
+  <page>
+    <title>Arigatō</title>
+    <ns>0</ns>
+    <id>11</id>
+    <revision>
+      <text xml:space="preserve">Arigato with macron transliterates to ASCII Arigato.</text>
+    </revision>
+  </page>
+  <!-- Self-closing ref inside infobox must not break balanced {{ }} stripping. -->
+  <page>
+    <title>New York (state)</title>
+    <ns>0</ns>
+    <id>12</id>
+    <revision>
+      <text xml:space="preserve">{{Infobox settlement
+| name = New York<ref name="census" />
+}}
+'''New York''' is a state in the Northeastern United States.<ref>A citation.</ref>
+</text>
+    </revision>
+  </page>
 </mediawiki>

@@ -40,8 +40,8 @@ RE_BOLDITAL = re.compile(r"'{2,5}")
 RE_EXTERNAL = re.compile(r"\[(?:https?://|mailto:)[^\]\s]+\s+([^\]]+)\]", re.I)
 RE_EXTERNAL_BARE = re.compile(r"\[(?:https?://|mailto:)[^\]\s]+\]", re.I)
 RE_HTTP = re.compile(r"https?://\S+")
-RE_REF = re.compile(r"<ref\b[^>]*>.*?</ref>", re.I | re.S)
-RE_REF_SINGLE = re.compile(r"<ref\b[^|]*/\s*>", re.I)
+RE_REF = re.compile(r"<ref\b[^>]*?(?<!/)>.*?</ref>", re.I | re.S)
+RE_REF_SINGLE = re.compile(r"<ref\b[^>]*/\s*>", re.I)
 RE_COMMENT = re.compile(r"<!--.*?-->", re.S)
 RE_HTML = re.compile(r"</?[a-zA-Z][^>]*>")
 RE_TABLE_ROW = re.compile(r"^\s*[|!].*$", re.M)
@@ -58,9 +58,17 @@ RE_WS = re.compile(r"[ \t]+")
 RE_BLANK = re.compile(r"\n{3,}")
 
 
-def title_key(title: str) -> str:
-    s = title.replace("_", " ").strip()
-    return s.casefold()
+def stored_title(title: str) -> bytes:
+    """Exact ASCII title bytes written to titles.dat (matches C reader)."""
+    b = to_ascii(title.replace("_", " ").strip()).encode("ascii", "ignore")
+    if len(b) > 180:
+        b = b[:180]
+    return b
+
+
+def title_key(title: str) -> bytes:
+    """ASCII-folded sort/lookup key matching wiki_title_cmp() in src/wiki.c."""
+    return stored_title(title).replace(b"_", b" ").lower()
 
 
 def wr_u16(v: int) -> bytes:
@@ -112,7 +120,11 @@ def to_ascii(s: str) -> str:
 # --- Wikitext cleanup ------------------------------------------------------
 
 def _strip_balanced(text: str, open_tok: str, close_tok: str) -> str:
-    """Remove nested open_tok...close_tok regions (e.g. {{ }})."""
+    """Remove nested open_tok...close_tok regions (e.g. {{ }}).
+
+    If an open_tok is unclosed before EOF, skip only that single open_tok rather
+    than discarding the rest of the article.
+    """
     out = []
     i = 0
     n = len(text)
@@ -130,7 +142,11 @@ def _strip_balanced(text: str, open_tok: str, close_tok: str) -> str:
                     j += cl
                 else:
                     j += 1
-            i = j
+            if depth == 0:
+                i = j
+            else:
+                # Unclosed delimiter: drop just the stray opener, preserve text.
+                i += ol
         else:
             out.append(text[i])
             i += 1
@@ -180,7 +196,7 @@ def wikitext_to_payload(wikitext: str, max_bytes: int) -> Tuple[Optional[str], s
     text = html.unescape(wikitext)
     m = RE_REDIRECT.match(text.lstrip())
     if m:
-        tgt = m.group(1).split("|", 1)[0].split("#", 1)[0].strip().replace("_", " ")
+        tgt = m.group(1).split("|", 1)[0].split("#", 1)[0].strip().lstrip(":").strip().replace("_", " ")
         return tgt, ""
 
     # Preserve nowiki/pre contents briefly
@@ -193,8 +209,8 @@ def wikitext_to_payload(wikitext: str, max_bytes: int) -> Tuple[Optional[str], s
     text = RE_NOWIKI.sub(hold, text)
     text = RE_PRE.sub(hold, text)
     text = RE_COMMENT.sub("", text)
-    text = RE_REF.sub("", text)
     text = RE_REF_SINGLE.sub("", text)
+    text = RE_REF.sub("", text)
     text = RE_GALLERY.sub("", text)
     text = RE_MATH.sub("", text)
     text = RE_FILE.sub("", text)
@@ -420,13 +436,15 @@ def pack_dump(
 
     n_shards = shards.close()
 
-    # Sort by title key; keep first on duplicate keys
-    entries.sort(key=lambda e: (title_key(e.title), e.title))
+    # Sort by ASCII title key (matching wiki_title_cmp); real articles BEFORE
+    # redirects so case/diacritic redirects like "TEXAS" -> "Texas" never
+    # clobber the real article on deduplication.
+    entries.sort(key=lambda e: (title_key(e.title), 1 if e.is_redirect else 0, e.title))
     dedup: List[Entry] = []
     seen = set()
     for e in entries:
         k = title_key(e.title)
-        if k in seen:
+        if not k or k in seen:
             continue
         seen.add(k)
         dedup.append(e)
@@ -467,7 +485,9 @@ def _kept_entries(entries: List[Entry]) -> List[Entry]:
     by_key = {title_key(e.title): e for e in entries}
     article_keys = {title_key(e.title) for e in entries if not e.is_redirect}
 
-    def resolves_to_article(start_key: str) -> bool:
+    def resolves_to_article(start_key: bytes) -> bool:
+        if not start_key:
+            return False
         seen = set()
         k = start_key
         for _ in range(8):
@@ -479,14 +499,14 @@ def _kept_entries(entries: List[Entry]) -> List[Entry]:
             e = by_key.get(k)
             if e is None or not e.is_redirect:
                 return False
-            k = title_key(e.redirect_to)
+            k = title_key(e.redirect_to.lstrip(":"))
         return False
 
     kept: List[Entry] = []
     for e in entries:
         if not e.is_redirect:
             kept.append(e)
-        elif resolves_to_article(title_key(e.redirect_to)):
+        elif resolves_to_article(title_key(e.redirect_to.lstrip(":"))):
             kept.append(e)
     return kept
 
@@ -499,25 +519,36 @@ def write_index(
     n_art: int,
 ) -> int:
     """Write titles.dat / titles.idx / wiki.meta. Returns index entry count."""
-    final_entries = _kept_entries(entries)
+    # Ensure strict ASCII-key sort order with articles preferred over redirects.
+    entries.sort(key=lambda e: (title_key(e.title), 1 if e.is_redirect else 0, e.title))
+    dedup: List[Entry] = []
+    seen = set()
+    for e in entries:
+        k = title_key(e.title)
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        dedup.append(e)
+
+    final_entries = _kept_entries(dedup)
     key_to_index = {title_key(e.title): i for i, e in enumerate(final_entries)}
 
     titles_size = 0
+    n_art_kept = 0
     with open(os.path.join(outdir, "titles.dat"), "wb") as tfp, open(
         os.path.join(outdir, "titles.idx"), "wb"
     ) as ifp:
         for e in final_entries:
-            title_b = to_ascii(e.title.replace("_", " ")).encode("ascii", "ignore")
-            if len(title_b) > 180:
-                title_b = title_b[:180]
+            title_b = stored_title(e.title)
             toff = titles_size
             tfp.write(title_b)
             titles_size += len(title_b)
             if e.is_redirect:
-                tgt = key_to_index[title_key(e.redirect_to)]
+                tgt = key_to_index[title_key(e.redirect_to.lstrip(":"))]
                 flags, shard, offset, length = FLAG_REDIRECT, SHARD_NONE, tgt, 0
             else:
                 flags, shard, offset, length = 0, e.shard, e.offset, e.length
+                n_art_kept += 1
             ifp.write(wr_u32(toff))
             ifp.write(wr_u16(len(title_b)))
             ifp.write(wr_u16(flags))
@@ -532,7 +563,7 @@ def write_index(
     meta[4:6] = wr_u16(VERSION)
     meta[6:8] = wr_u16(0)
     meta[8:12] = wr_u32(n_entries)
-    meta[12:16] = wr_u32(n_art)
+    meta[12:16] = wr_u32(n_art_kept)
     meta[16:18] = wr_u16(n_shards)
     meta[18:20] = wr_u16(0)
     meta[20:24] = wr_u32(max_article)

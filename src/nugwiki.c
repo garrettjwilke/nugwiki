@@ -886,8 +886,13 @@ static int load_pane_tab(int pi, int ti)
 	if (bwin < 0)
 		busy_show("Loading article: ", tbuf[0] ? tbuf : t->title);
 
-	if (pn->loaded)
+	if (pn->loaded) {
+		int same_tab = (pn->tab == ti);
+		uint32_t saved_scroll = t->scroll_off;
 		unload_pane(pi);
+		if (same_tab)
+			t->scroll_off = saved_scroll;
+	}
 
 	if (wiki_load_article(&pack, resolved, &pn->art) != 0) {
 		busy_end();
