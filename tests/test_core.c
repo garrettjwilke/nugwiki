@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* snprintf */
+
 static int fails;
 
 static void expect(int cond, const char *msg)
@@ -38,6 +40,24 @@ int main(int argc, char **argv)
 	expect(pack.meta.n_entries > 0, "entries > 0");
 	expect(pack.meta.n_shards >= 1, "shards >= 1");
 
+	/* Nested a/DDD/NN layout (or legacy flat still loadable). */
+	{
+		char path[256];
+		FILE *fp;
+		snprintf(path, sizeof(path), "%s/a/000/00", argv[1]);
+		fp = fopen(path, "rb");
+		if (fp) {
+			fclose(fp);
+			expect(1, "nested shard a/000/00 present");
+		} else {
+			snprintf(path, sizeof(path), "%s/articles.0000", argv[1]);
+			fp = fopen(path, "rb");
+			expect(fp != NULL, "legacy or nested shard present");
+			if (fp)
+				fclose(fp);
+		}
+	}
+
 	n = wiki_find_title(&pack, "Alpha", &idx);
 	expect(n >= 0, "find Alpha");
 	expect(!(idx.flags & WIKI_IDX_REDIRECT), "Alpha not redirect");
@@ -59,6 +79,16 @@ int main(int argc, char **argv)
 		/* After redirect follow, entry is Alpha's body */
 		expect(wiki_load_article(&pack, g, &art) == 0, "load via Gamma");
 		expect(strstr(art.text, "first letter") != NULL, "Gamma->Alpha body");
+	}
+
+	/* Eta -> Alpha must survive dangling redirects earlier in the index */
+	{
+		int e = wiki_find_title(&pack, "Eta", &idx);
+		expect(e >= 0, "find Eta via redirect");
+		expect(wiki_load_article(&pack, e, &art) == 0, "load via Eta");
+		expect(strstr(art.text, "first letter") != NULL, "Eta->Alpha body");
+		expect(wiki_find_title(&pack, "Aardvark", &idx) < 0, "dangling Aardvark dropped");
+		expect(wiki_find_title(&pack, "Banana", &idx) < 0, "dangling Banana dropped");
 	}
 
 	/* Prefix search */

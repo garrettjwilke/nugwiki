@@ -2,24 +2,32 @@
 #include "prefs.h"
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
-#define CFG_BM "/root/.config/nugwiki/bookmarks"
+#include "nugapp.h"
+
+#define CFG_BM    "/root/.config/nugwiki/bookmarks"
+#define CFG_TMP   "/root/.config/nugwiki/bookmarks.tmp"
+#define BM_TMP    "/tmp/.nugwiki-bm"
+#define BM_HFS    "@0:NugPrefs:nugwiki Bookmarks"
 
 static void parse_buf(struct bookmarks *b, char *buf)
 {
-	char *p, *e;
+	char *p, *e, *next;
 
-	for (p = buf; *p && b->n < BM_MAX; p = (*e ? e + 1 : e)) {
+	for (p = buf; *p && b->n < BM_MAX; p = next) {
 		char *tab;
 		int i;
 
 		e = strchr(p, '\n');
-		if (!e)
-			e = p + strlen(p);
-		else
+		if (e) {
 			*e = '\0';
+			next = e + 1;
+		} else {
+			next = p + strlen(p);
+		}
 		if (!p[0] || p[0] == '#')
 			continue;
 		/* title\ttitle  or just title */
@@ -34,49 +42,137 @@ static void parse_buf(struct bookmarks *b, char *buf)
 	}
 }
 
-void bm_load(struct bookmarks *b)
+static void load_hfs(struct bookmarks *b)
 {
 	char buf[4096];
-	int fd, n;
+	int fd, n = 0;
 
-	memset(b, 0, sizeof(*b));
-	if (!prefs_home_ok())
+	unlink(BM_TMP);
+	if (nug_disk("c\t" BM_HFS "\t" BM_TMP, NULL, NULL) < 0)
 		return;
-	fd = open(CFG_BM, O_RDONLY);
-	if (fd < 0)
-		return;
-	n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
+	fd = open(BM_TMP, O_RDONLY);
+	if (fd >= 0) {
+		n = (int)read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+	}
+	unlink(BM_TMP);
 	if (n < 0)
 		n = 0;
 	buf[n] = '\0';
 	parse_buf(b, buf);
 }
 
-int bm_save(struct bookmarks *b)
+void bm_load(struct bookmarks *b)
 {
 	char buf[4096];
-	int fd, i, l = 0, ok;
+	int fd, n;
 
-	if (!prefs_home_ok())
-		return -1;
-	prefs_cfg_dir();
-	for (i = 0; i < b->n && l < (int)sizeof(buf) - 90; i++) {
+	memset(b, 0, sizeof(*b));
+	if (prefs_home_ok()) {
+		fd = open(CFG_BM, O_RDONLY);
+		if (fd >= 0) {
+			n = (int)read(fd, buf, sizeof(buf) - 1);
+			close(fd);
+			if (n < 0)
+				n = 0;
+			buf[n] = '\0';
+			parse_buf(b, buf);
+			return;
+		}
+		load_hfs(b);
+		if (b->n > 0)
+			bm_save(b);
+		return;
+	}
+	load_hfs(b);
+}
+
+static int write_all(int fd, const char *buf, int n)
+{
+	int off = 0, w;
+
+	while (off < n) {
+		w = (int)write(fd, buf + off, (size_t)(n - off));
+		if (w <= 0)
+			return -1;
+		off += w;
+	}
+	return 0;
+}
+
+static int format_bm(struct bookmarks *b, char *buf, int bufsz)
+{
+	int i, l = 0;
+
+	for (i = 0; i < b->n && l < bufsz - 90; i++) {
 		const char *t = b->item[i].title;
 		int j;
-		for (j = 0; t[j] && l < (int)sizeof(buf) - 3; j++)
+		for (j = 0; t[j] && l < bufsz - 3; j++)
 			buf[l++] = t[j];
 		buf[l++] = '\t';
-		for (j = 0; t[j] && l < (int)sizeof(buf) - 2; j++)
+		for (j = 0; t[j] && l < bufsz - 2; j++)
 			buf[l++] = t[j];
 		buf[l++] = '\n';
 	}
-	fd = open(CFG_BM, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	return l;
+}
+
+static int save_linux(struct bookmarks *b)
+{
+	char buf[4096];
+	int fd, l;
+
+	prefs_cfg_dir();
+	l = format_bm(b, buf, (int)sizeof(buf));
+	fd = open(CFG_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0)
 		return -1;
-	ok = write(fd, buf, (size_t)l) == l;
+	if (write_all(fd, buf, l) < 0) {
+		close(fd);
+		unlink(CFG_TMP);
+		return -1;
+	}
+	/* Bookmarks are rare; fsync is fine. Never call sync(). */
+	fsync(fd);
 	close(fd);
-	return ok ? 0 : -1;
+	if (rename(CFG_TMP, CFG_BM) < 0) {
+		unlink(CFG_TMP);
+		return -1;
+	}
+	return 0;
+}
+
+static int save_hfs(struct bookmarks *b)
+{
+	char buf[4096];
+	int fd, l;
+
+	l = format_bm(b, buf, (int)sizeof(buf));
+	fd = open(BM_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return -1;
+	if (write_all(fd, buf, l) < 0) {
+		close(fd);
+		unlink(BM_TMP);
+		return -1;
+	}
+	close(fd);
+	nug_disk("k\t@0:NugPrefs", NULL, NULL);
+	nug_disk("x\t" BM_HFS, NULL, NULL);
+	if (nug_disk("c\t" BM_TMP "\t" BM_HFS, NULL, NULL) < 0) {
+		unlink(BM_TMP);
+		return -1;
+	}
+	nug_disk("f\t@0", NULL, NULL);
+	unlink(BM_TMP);
+	return 0;
+}
+
+int bm_save(struct bookmarks *b)
+{
+	if (prefs_home_ok())
+		return save_linux(b);
+	return save_hfs(b);
 }
 
 int bm_add(struct bookmarks *b, const char *title)

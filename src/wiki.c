@@ -149,6 +149,7 @@ int wiki_pack_open(struct wiki_pack *p, const char *dir)
 static int shard_fd(struct wiki_pack *p, int shard)
 {
 	char name[16];
+	int d, f;
 
 	if (shard < 0 || shard >= (int)p->meta.n_shards)
 		return -1;
@@ -159,28 +160,43 @@ static int shard_fd(struct wiki_pack *p, int shard)
 		p->fd_shard = -1;
 		p->shard_open = -1;
 	}
-	/* articles.NNNN (4-digit); fall back to articles.NNN for older packs */
+	/* Preferred: a/DDD/NN (100 files per dir, FAT32-friendly). */
+	d = shard / 100;
+	f = shard % 100;
 	name[0] = 'a';
-	name[1] = 'r';
-	name[2] = 't';
-	name[3] = 'i';
-	name[4] = 'c';
-	name[5] = 'l';
-	name[6] = 'e';
-	name[7] = 's';
-	name[8] = '.';
-	name[9] = (char)('0' + (shard / 1000) % 10);
-	name[10] = (char)('0' + (shard / 100) % 10);
-	name[11] = (char)('0' + (shard / 10) % 10);
-	name[12] = (char)('0' + shard % 10);
-	name[13] = '\0';
+	name[1] = '/';
+	name[2] = (char)('0' + (d / 100) % 10);
+	name[3] = (char)('0' + (d / 10) % 10);
+	name[4] = (char)('0' + d % 10);
+	name[5] = '/';
+	name[6] = (char)('0' + (f / 10) % 10);
+	name[7] = (char)('0' + f % 10);
+	name[8] = '\0';
 	p->fd_shard = open_ro(p->dir, name);
-	if (p->fd_shard < 0 && shard < 1000) {
-		name[9] = (char)('0' + (shard / 100) % 10);
-		name[10] = (char)('0' + (shard / 10) % 10);
-		name[11] = (char)('0' + shard % 10);
-		name[12] = '\0';
+	if (p->fd_shard < 0) {
+		/* Legacy flat: articles.NNNN, then articles.NNN */
+		name[0] = 'a';
+		name[1] = 'r';
+		name[2] = 't';
+		name[3] = 'i';
+		name[4] = 'c';
+		name[5] = 'l';
+		name[6] = 'e';
+		name[7] = 's';
+		name[8] = '.';
+		name[9] = (char)('0' + (shard / 1000) % 10);
+		name[10] = (char)('0' + (shard / 100) % 10);
+		name[11] = (char)('0' + (shard / 10) % 10);
+		name[12] = (char)('0' + shard % 10);
+		name[13] = '\0';
 		p->fd_shard = open_ro(p->dir, name);
+		if (p->fd_shard < 0 && shard < 1000) {
+			name[9] = (char)('0' + (shard / 100) % 10);
+			name[10] = (char)('0' + (shard / 10) % 10);
+			name[11] = (char)('0' + shard % 10);
+			name[12] = '\0';
+			p->fd_shard = open_ro(p->dir, name);
+		}
 	}
 	if (p->fd_shard < 0)
 		return -1;

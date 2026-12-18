@@ -9,9 +9,9 @@ DUMP        ?= ../simplewiki-latest-pages-articles.xml.bz2
 DATA        ?= $(abspath $(CURDIR)/data)
 FIXTURE_OUT ?= /tmp/nugwiki_fixture
 
-CORE_SRCS := src/wiki.c src/layout.c src/prefs.c src/bookmarks.c
+CORE_SRCS := src/wiki.c src/layout.c src/prefs.c src/bookmarks.c src/session.c
 APP_SRCS  := src/nugwiki.c $(CORE_SRCS)
-APP_HDRS  := src/wiki.h src/layout.h src/prefs.h src/bookmarks.h
+APP_HDRS  := src/wiki.h src/layout.h src/prefs.h src/bookmarks.h src/session.h
 
 .PHONY: all radius app 68000 hda test pack-fixture pack-data pack-hda pack-fixture-hda shrink-home lookup clean
 
@@ -115,11 +115,11 @@ shrink-home:
 pack-shard-test:
 	rm -rf /tmp/nugwiki_shards
 	python3 pack.py "$(DUMP)" /tmp/nugwiki_shards --max-articles 800 --shard-mb 1 --stats
-	@test $$(ls /tmp/nugwiki_shards/articles.* 2>/dev/null | wc -l | tr -d ' ') -ge 2
+	@test $$(find /tmp/nugwiki_shards/a -type f 2>/dev/null | wc -l | tr -d ' ') -ge 2
 	cc -Wall -Wextra -g -Isrc $(CORE_SRCS) tools/wiki_lookup.c -o /tmp/nugwiki_lookup
 	/tmp/nugwiki_lookup /tmp/nugwiki_shards April >/dev/null || \
 	  /tmp/nugwiki_lookup /tmp/nugwiki_shards "April" >/dev/null || true
-	@echo "shard test ok ($$(ls /tmp/nugwiki_shards/articles.* | wc -l | tr -d ' ') shards)"
+	@echo "shard test ok ($$(find /tmp/nugwiki_shards/a -type f | wc -l | tr -d ' ') shards)"
 
 test: pack-fixture
 	cc -Wall -Wextra -g -fsanitize=address,undefined -Isrc \

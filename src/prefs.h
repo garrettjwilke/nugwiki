@@ -17,6 +17,7 @@ struct nugwiki_prefs {
 	int font;        /* 0..3 */
 	int dark_mode;
 	int link_click;  /* LINK_CLICK_SINGLE or LINK_CLICK_DOUBLE */
+	int save_tabs;   /* 0/1: persist article tabs on quit */
 };
 
 void prefs_init(struct nugwiki_prefs *p);

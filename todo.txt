@@ -1,0 +1,21 @@
+so, can we make a new build-radius-nugget.sh script?
+
+it should check if docker exists and if running, then if it has the docker setup run the build, if it doesnt have the docker VMs it should download and set those up then run the build...if build succeeds, it should move the HD00_nugget_linux_radius.hda file to the base of this directory so it sits next to the other 2 disk images
+
+in order for radius linux to work, it needs the mounted home directory hda file also, so if one does not exist, it should make one at 100MB...this should be configurable via a variable at the top of the script...actually there should be variables for what the filename of the images should be called
+IMAGE_BASE_NAME="HD00_nugget_linux_radius.hda"
+IMAGE_HOME_NAME="HD10_home_directory.hda"
+IMAGE_HOME_SIZE="100"    # size in MB
+
+i have a lot of things here and i would like an easy way to just get this setup for a regular user
+
+-------
+
+copy text
+
+article render
+  make a nice PDF/document of the article
+  clean up and format everything with rules
+
+fix Go > Search and Go > Bookmarks
+  both do nothing

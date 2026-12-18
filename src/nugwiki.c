@@ -1,9 +1,10 @@
 /*
  * NugWiki: offline Wikipedia for Nugget Linux (nugdesk).
  *
- * Main window (Search / Bookmarks tabs) stays open for the app lifetime.
- * Articles open in a separate reader window; closing it returns to main.
- * Corpus at /root/nugwiki; prefs/bookmarks under /root/.config/nugwiki/.
+ * One window: a tab strip (max 8). A tab is either Search/Bookmarks ("home")
+ * or an article. Background article tabs keep only entry id + scroll offset.
+ * Optional split view shows two tabs. Session restore on launch when enabled.
+ * Corpus at /root/nugwiki; prefs/bookmarks/session under /root/.config/nugwiki/.
  */
 #include <fcntl.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@
 #include "bookmarks.h"
 #include "layout.h"
 #include "prefs.h"
+#include "session.h"
 #include "wiki.h"
 
 /* ---- Fonts ---- */
@@ -50,6 +52,15 @@ enum {
 	M_FONT3,
 	M_DARK,
 	M_SETTINGS,
+	M_SPLIT,
+	M_CLOSE_TAB,
+	M_NEW_TAB,
+};
+
+enum {
+	TAB_HIT_NONE = -1,
+	TAB_HIT_PLUS = -2,
+	TAB_HIT_CLOSE = -3, /* ti in tab_hit_ti */
 };
 
 enum { TAB_SEARCH = 0, TAB_BOOKMARKS = 1 };
@@ -61,11 +72,15 @@ enum { H_NONE, H_UP, H_DN, H_PUP, H_PDN, H_THUMB };
 #define MY        6
 #define LINE_GAP  3
 #define TAB_H     22
+#define ART_TAB_H 20
 #define ROW_H     16
 #define PAGE_KEEP 2
+#define DIV_W     4
+#define PANE_MIN  120
+#define ART_TAB_MAX SESSION_TAB_MAX
 
 #define SW_W       460
-#define SW_H       240
+#define SW_H       268
 #define SW_ROW0    26
 #define SW_LEFT_X  14
 #define SW_RIGHT_X 242
@@ -74,8 +89,24 @@ enum { H_NONE, H_UP, H_DN, H_PUP, H_PDN, H_THUMB };
 #define SW_BTN_H   20
 #define SW_CANCEL_X  150
 #define SW_OK_X      238
-#define SW_BTN_Y     208
+#define SW_BTN_Y     236
 #define PTR_MAX    48
+
+struct art_tab {
+	int entry; /* >=0 article; -1 = Search/Bookmarks home tab */
+	char title[WIKI_TITLE_MAX];
+	uint32_t scroll_off;
+	int hist[WIKI_HIST_MAX];
+	int nhist;
+};
+
+struct art_pane {
+	struct wiki_article art;
+	struct article_layout lay;
+	int tab; /* index into tabs[], or -1 */
+	int top_line;
+	int loaded;
+};
 
 static struct nugwiki_prefs prefs;
 static struct bookmarks bms;
@@ -84,18 +115,19 @@ static struct wiki_pack pack;
 static int pack_open;
 static char pack_dir[WIKI_PATH_MAX] = "/root/nugwiki";
 
-static struct wiki_article art;
-static struct article_layout lay;
-static int art_loaded;
-static int cur_entry = -1;
-static int top_line;
-static int hist[WIKI_HIST_MAX];
-static int nhist;
+static struct art_tab tabs[ART_TAB_MAX];
+static int ntabs;
+static struct art_pane panes[2];
+static int focus_pane;
+static int split_on;
+static int div_pct = 50;
+static int tab_drag = -1;
+static int tab_hit_ti = -1; /* for TAB_HIT_CLOSE */
+static int div_drag;
 
-static int main_win = -1, art_win = -1, bwin = -1, swin = -1;
-static int main_ww = 420, main_wh = 280;
+static int art_win = -1, bwin = -1, swin = -1;
 static int art_ww = 460, art_wh = 290;
-static int main_tab = TAB_SEARCH;
+static int main_tab = TAB_SEARCH; /* Search vs Bookmarks inside a home tab */
 static int chrome_bot = 15;
 
 static char query[80];
@@ -103,7 +135,7 @@ static int query_len;
 static int match_idx[WIKI_SEARCH_MAX];
 static char match_title[WIKI_SEARCH_MAX][WIKI_TITLE_MAX];
 static int nmatch, sel_match, list_top;
-static int searched; /* 1 after Enter; show results */
+static int searched;
 static char last_search_q[80];
 
 static char status[80];
@@ -117,8 +149,19 @@ static int sw_start_pick;
 static int sw_link_pick;
 static int sw_font_pick;
 static int sw_dark_pick;
+static int sw_save_pick;
 static int sw_held = -1;
 static const int sw_scroll_opts[] = { 6, 8, 10, 12 };
+
+static void draw_article(void);
+static void ensure_art_window(void);
+static void update_art_pointers(void);
+static void maybe_save_session(void);
+static int is_home_tab(int ti);
+static void open_home_tab(void);
+static void handle_key_home(const char *k, int n);
+static void on_click_home(int pi, int x, int y, int clicks);
+static void focus_nav(int subtab);
 
 /* ---- helpers ---- */
 
@@ -188,6 +231,11 @@ static int cur_font(void)
 static int dark_mode(void)
 {
 	return prefs.dark_mode;
+}
+
+static struct art_pane *fpane(void)
+{
+	return &panes[focus_pane];
 }
 
 /* ---- busy popup ---- */
@@ -388,184 +436,7 @@ static void run_search(void)
 	}
 }
 
-/* ---- article load / nav ---- */
-
-static void push_hist(int entry)
-{
-	if (nhist >= WIKI_HIST_MAX) {
-		int i;
-		for (i = 1; i < WIKI_HIST_MAX; i++)
-			hist[i - 1] = hist[i];
-		nhist = WIKI_HIST_MAX - 1;
-	}
-	hist[nhist++] = entry;
-}
-
-static void art_recompute(void);
-static int art_cols(void);
-static void draw_article(void);
-static void draw_main(void);
-static void ensure_art_window(void);
-static void update_art_pointers(void);
-static void rewrap_article(void);
-
-static int open_entry(int entry, int push)
-{
-	struct wiki_idx e;
-	char tbuf[WIKI_TITLE_MAX];
-	int resolved = entry;
-	int hops = 0;
-
-	if (!pack_open)
-		return -1;
-	while (hops < 8) {
-		if (wiki_read_entry(&pack, resolved, &e) != 0)
-			return -1;
-		if (!(e.flags & WIKI_IDX_REDIRECT))
-			break;
-		if (e.offset >= pack.meta.n_entries)
-			return -1;
-		resolved = (int)e.offset;
-		hops++;
-	}
-	if (e.flags & WIKI_IDX_REDIRECT)
-		return -1;
-	if (wiki_read_title(&pack, &e, tbuf, sizeof(tbuf)) < 0)
-		return -1;
-
-	/* Show popup immediately if caller did not already. */
-	if (bwin < 0)
-		busy_show("Loading article: ", tbuf);
-
-	if (push && art_loaded && cur_entry >= 0)
-		push_hist(cur_entry);
-
-	wiki_article_free(&art);
-	wiki_article_init(&art);
-	if (wiki_load_article(&pack, resolved, &art) != 0) {
-		busy_end();
-		set_status("Cannot load article");
-		art_loaded = 0;
-		draw_main();
-		return -1;
-	}
-	cur_entry = resolved;
-	art_loaded = 1;
-	top_line = 0;
-	layout_free(&lay);
-	layout_init(&lay);
-	ensure_art_window();
-	art_recompute();
-	layout_wrap(&lay, &art, art_cols());
-	busy_end();
-	{
-		char t[96];
-		t[0] = '\0';
-		scat(t, "NugWiki: ");
-		scat(t, art.title);
-		if (art_win >= 0)
-			nug_title(art_win, t);
-	}
-	set_status(art.title);
-	draw_article();
-	return 0;
-}
-
-static int open_title(const char *title, int push)
-{
-	struct wiki_idx e;
-	int ent;
-
-	if (!pack_open)
-		return -1;
-	/* Popup first — before index seeks — so the click feels instant. */
-	if (bwin < 0)
-		busy_show("Loading article: ", title);
-	ent = wiki_find_title(&pack, title, &e);
-	if (ent < 0) {
-		busy_end();
-		set_status("Not found");
-		if (main_win >= 0)
-			draw_main();
-		return -1;
-	}
-	return open_entry(ent, push);
-}
-
-static void close_article(void)
-{
-	if (art_win >= 0) {
-		nug_close(art_win);
-		art_win = -1;
-	}
-	art_loaded = 0;
-	wiki_article_free(&art);
-	layout_free(&lay);
-	cur_entry = -1;
-	nhist = 0;
-	set_status("Ready");
-	draw_main();
-}
-
-static void go_back(void)
-{
-	if (nhist <= 0) {
-		close_article();
-		return;
-	}
-	nhist--;
-	open_entry(hist[nhist], 0);
-}
-
-static void go_random(void)
-{
-	struct wiki_idx e;
-	char tbuf[WIKI_TITLE_MAX];
-	uint32_t n;
-	int try, pick = -1;
-
-	if (!pack_open) {
-		set_status("Open a corpus first");
-		draw_main();
-		return;
-	}
-	n = pack.meta.n_entries;
-	if (n == 0) {
-		set_status("Corpus is empty");
-		draw_main();
-		return;
-	}
-	/* Prefer a real article; redirects still resolve via open_entry. */
-	for (try = 0; try < 24; try++) {
-		pick = (int)((uint32_t)rand() % n);
-		if (wiki_read_entry(&pack, pick, &e) != 0)
-			continue;
-		if (!(e.flags & WIKI_IDX_REDIRECT))
-			break;
-	}
-	if (pick < 0 || wiki_read_entry(&pack, pick, &e) != 0) {
-		set_status("Random failed");
-		draw_main();
-		return;
-	}
-	tbuf[0] = '\0';
-	if (wiki_read_title(&pack, &e, tbuf, sizeof(tbuf)) < 0)
-		scat(tbuf, "...");
-	busy_show("Loading article: ", tbuf);
-	open_entry(pick, 1);
-}
-
-static int link_at_offset(uint32_t off)
-{
-	int i;
-	for (i = 0; i < art.nlinks; i++) {
-		if (off >= art.links[i].start && off < art.links[i].end)
-			return i;
-	}
-	return -1;
-}
-
-/* ---- drawing primitives ---- */
+/* ---- drawing primitives (needed before article draw) ---- */
 
 static void bm_clear(unsigned short *bm, int stride_w, int h)
 {
@@ -706,147 +577,704 @@ static int bar_hit(int y, int H, int y0, int nlines, int rows, int top)
 	return y < ty ? H_PUP : y >= ty + SBW ? H_PDN : H_THUMB;
 }
 
-/* ---- main window ---- */
-
-static int main_list_rows(void)
-{
-	int h = main_wh - TAB_H - chrome_bot - 8;
-	int rows = h / ROW_H;
-	return rows > 1 ? rows : 1;
-}
-
-static void draw_tabs(void)
-{
-	int tw1 = nug_text_w(NUG_SYSTEM, "Search", 6) + 24;
-	int tw2 = nug_text_w(NUG_SYSTEM, "Bookmarks", 9) + 24;
-	int x = 4, y = 2, h = TAB_H - 4;
-
-	nug_fill(main_win, 0, 0, main_ww, TAB_H, NUG_WHITE);
-	nug_fill(main_win, 0, TAB_H - 1, main_ww, TAB_H, NUG_BLACK);
-
-	/* Search tab */
-	if (main_tab == TAB_SEARCH)
-		nug_fill(main_win, x, y, x + tw1, TAB_H, NUG_WHITE);
-	else
-		nug_fill(main_win, x, y, x + tw1, y + h, NUG_GRAY);
-	nug_frame(main_win, x, y, x + tw1, TAB_H);
-	nug_text(main_win, x + 12, y + 4, NUG_SYSTEM, NUG_TEXT_BLACK, "Search", 6);
-
-	x += tw1 + 2;
-	if (main_tab == TAB_BOOKMARKS)
-		nug_fill(main_win, x, y, x + tw2, TAB_H, NUG_WHITE);
-	else
-		nug_fill(main_win, x, y, x + tw2, y + h, NUG_GRAY);
-	nug_frame(main_win, x, y, x + tw2, TAB_H);
-	nug_text(main_win, x + 12, y + 4, NUG_SYSTEM, NUG_TEXT_BLACK, "Bookmarks", 9);
-}
-
-static void draw_main(void)
-{
-	int i, y, rows, nitems, fh;
-
-	if (main_win < 0)
-		return;
-	chrome_bot = nug_font_h(NUG_MONO) + 2;
-	nug_fill(main_win, 0, 0, main_ww, main_wh, NUG_WHITE);
-	draw_tabs();
-
-	rows = main_list_rows();
-	fh = nug_font_h(NUG_SYSTEM);
-
-	if (main_tab == TAB_SEARCH) {
-		char prompt[96];
-		prompt[0] = '\0';
-		scat(prompt, "Search: ");
-		scat(prompt, query);
-		scat(prompt, "_");
-		nug_fill(main_win, 0, TAB_H, main_ww - SBW, TAB_H + ROW_H + 4, NUG_GRAY);
-		nug_text(main_win, MX, TAB_H + 4, NUG_SYSTEM, NUG_TEXT_BLACK,
-			 prompt, (int)strlen(prompt));
-
-		nitems = searched ? nmatch : 0;
-		for (i = 0; i < nitems; i++) {
-			int row = i - list_top;
-			if (row < 0 || row >= rows - 1)
-				continue;
-			y = TAB_H + ROW_H + 8 + row * ROW_H;
-			if (i == sel_match)
-				nug_fill(main_win, MX - 2, y - 1,
-					 main_ww - SBW - 4, y + ROW_H - 2, NUG_GRAY);
-			nug_text(main_win, MX, y, NUG_SYSTEM, NUG_TEXT_BLACK,
-				 match_title[i], (int)strlen(match_title[i]));
-		}
-		if (!searched && query_len == 0) {
-			nug_text(main_win, MX, TAB_H + ROW_H + 12, NUG_SYSTEM, NUG_TEXT_BLACK,
-				 "Type a title, then press Return.", 32);
-		}
-		draw_scrollbar(main_win, main_ww, main_wh, TAB_H,
-			       nitems > 0 ? nitems : 1, rows - 1, list_top);
-	} else {
-		nitems = bms.n;
-		for (i = 0; i < nitems; i++) {
-			int row = i - list_top;
-			if (row < 0 || row >= rows)
-				continue;
-			y = TAB_H + 6 + row * ROW_H;
-			if (i == sel_match)
-				nug_fill(main_win, MX - 2, y - 1,
-					 main_ww - SBW - 4, y + ROW_H - 2, NUG_GRAY);
-			nug_text(main_win, MX, y, NUG_SYSTEM, NUG_TEXT_BLACK,
-				 bms.item[i].title, (int)strlen(bms.item[i].title));
-		}
-		if (nitems == 0) {
-			nug_text(main_win, MX, TAB_H + 12, NUG_SYSTEM, NUG_TEXT_BLACK,
-				 "No bookmarks yet. Cmd-D while reading.", 38);
-		}
-		draw_scrollbar(main_win, main_ww, main_wh, TAB_H,
-			       nitems > 0 ? nitems : 1, rows, list_top);
-	}
-	(void)fh;
-	draw_status_bar(main_win, main_ww, main_wh);
-	nug_show();
-}
-
-static void set_tab(int tab)
-{
-	main_tab = tab;
-	sel_match = 0;
-	list_top = 0;
-	if (tab == TAB_SEARCH)
-		set_status(searched ? status : "Type a title, then Return");
-	else {
-		char buf[48], nbuf[16];
-		buf[0] = '\0';
-		fmt_uint(nbuf, (unsigned long)bms.n);
-		scat(buf, nbuf);
-		scat(buf, " bookmarks");
-		set_status(buf);
-	}
-	draw_main();
-}
-
-/* ---- article window ---- */
+/* ---- geometry ---- */
 
 static void art_recompute(void)
 {
 	chrome_bot = nug_font_h(NUG_MONO) + 2;
 }
 
-static int art_rows(void)
+static int content_top(void)
 {
-	int fh = fonts[cur_font()].h;
-	int text_h = art_wh - chrome_bot - MY * 2;
-	int rows = text_h / (fh + LINE_GAP);
+	return ntabs > 0 ? ART_TAB_H : 0;
+}
+
+static int split_x(void)
+{
+	int left = (art_ww * div_pct) / 100;
+	if (left < PANE_MIN)
+		left = PANE_MIN;
+	if (left > art_ww - PANE_MIN - DIV_W)
+		left = art_ww - PANE_MIN - DIV_W;
+	if (left < 40)
+		left = art_ww / 2;
+	return left;
+}
+
+static void pane_rect(int pi, int *x0, int *y0, int *x1, int *y1)
+{
+	int top = content_top();
+	*y0 = top;
+	*y1 = art_wh - chrome_bot;
+	if (!split_on) {
+		*x0 = 0;
+		*x1 = art_ww;
+		return;
+	}
+	{
+		int mid = split_x();
+		if (pi == 0) {
+			*x0 = 0;
+			*x1 = mid;
+		} else {
+			*x0 = mid + DIV_W;
+			*x1 = art_ww;
+		}
+	}
+}
+
+static int pane_at_xy(int x, int y)
+{
+	int x0, y0, x1, y1;
+	if (!split_on)
+		return 0;
+	if (y < content_top() || y >= art_wh - chrome_bot)
+		return focus_pane;
+	pane_rect(0, &x0, &y0, &x1, &y1);
+	if (x >= x0 && x < x1)
+		return 0;
+	pane_rect(1, &x0, &y0, &x1, &y1);
+	if (x >= x0 && x < x1)
+		return 1;
+	return focus_pane;
+}
+
+static int pane_rows(int pi)
+{
+	int x0, y0, x1, y1, fh, text_h, rows;
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	fh = fonts[cur_font()].h;
+	text_h = (y1 - y0) - MY * 2;
+	rows = text_h / (fh + LINE_GAP);
 	return rows > 1 ? rows : 1;
 }
 
-static int art_cols(void)
+static int pane_cols(int pi)
 {
-	int fw = fonts[cur_font()].w;
-	int text_w = art_ww - SBW - MX * 2;
-	int cols = text_w / fw;
-	return cols > 20 ? cols : 20;
+	int x0, y0, x1, y1, fw, text_w, cols;
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	fw = fonts[cur_font()].w;
+	text_w = (x1 - x0) - SBW - MX * 2;
+	cols = text_w / fw;
+	return cols > 12 ? cols : 12;
 }
+
+/* ---- session / tab stubs ---- */
+
+static void session_capture(struct session_state *s)
+{
+	int i, j;
+	session_clear(s);
+	s->ntabs = ntabs;
+	s->split = split_on;
+	s->div_pct = div_pct;
+	s->focus = focus_pane;
+	s->pane0 = panes[0].tab;
+	s->pane1 = panes[1].tab;
+	for (i = 0; i < ntabs; i++) {
+		s->tab[i].entry = tabs[i].entry;
+		s->tab[i].scroll_off = tabs[i].scroll_off;
+		memcpy(s->tab[i].title, tabs[i].title, WIKI_TITLE_MAX);
+		s->tab[i].nhist = tabs[i].nhist;
+		for (j = 0; j < tabs[i].nhist; j++)
+			s->tab[i].hist[j] = tabs[i].hist[j];
+	}
+}
+
+static void maybe_save_session(void)
+{
+	struct session_state s;
+	/* Only remove the session file when the user turns the option off
+	 * in Settings — never as a side effect of tab/home ops while the
+	 * flag is merely unset (e.g. prefs failed to load). */
+	if (!prefs.save_tabs)
+		return;
+	if (ntabs <= 0) {
+		session_remove();
+		return;
+	}
+	/* flush scroll from loaded panes into stubs */
+	{
+		int p;
+		for (p = 0; p < 2; p++) {
+			if (panes[p].loaded && panes[p].tab >= 0 && panes[p].tab < ntabs)
+				tabs[panes[p].tab].scroll_off =
+					layout_offset_for_line(&panes[p].lay, panes[p].top_line);
+		}
+	}
+	session_capture(&s);
+	session_save(&s);
+}
+
+static void tab_push_hist(struct art_tab *t, int entry)
+{
+	if (t->nhist >= WIKI_HIST_MAX) {
+		int i;
+		for (i = 1; i < WIKI_HIST_MAX; i++)
+			t->hist[i - 1] = t->hist[i];
+		t->nhist = WIKI_HIST_MAX - 1;
+	}
+	t->hist[t->nhist++] = entry;
+}
+
+static void unload_pane(int pi)
+{
+	struct art_pane *pn = &panes[pi];
+	if (pn->loaded && pn->tab >= 0 && pn->tab < ntabs)
+		tabs[pn->tab].scroll_off = layout_offset_for_line(&pn->lay, pn->top_line);
+	wiki_article_free(&pn->art);
+	wiki_article_init(&pn->art);
+	layout_free(&pn->lay);
+	layout_init(&pn->lay);
+	pn->loaded = 0;
+	pn->top_line = 0;
+}
+
+static int resolve_entry(int entry, struct wiki_idx *e_out, char *tbuf)
+{
+	struct wiki_idx e;
+	int resolved = entry;
+	int hops = 0;
+
+	if (!pack_open)
+		return -1;
+	while (hops < 8) {
+		if (wiki_read_entry(&pack, resolved, &e) != 0)
+			return -1;
+		if (!(e.flags & WIKI_IDX_REDIRECT))
+			break;
+		if (e.offset >= pack.meta.n_entries)
+			return -1;
+		resolved = (int)e.offset;
+		hops++;
+	}
+	if (e.flags & WIKI_IDX_REDIRECT)
+		return -1;
+	if (wiki_read_title(&pack, &e, tbuf, WIKI_TITLE_MAX) < 0)
+		return -1;
+	if (e_out)
+		*e_out = e;
+	return resolved;
+}
+
+static int is_home_tab(int ti)
+{
+	return ti >= 0 && ti < ntabs && tabs[ti].entry < 0;
+}
+
+static int load_pane_tab(int pi, int ti)
+{
+	struct art_pane *pn = &panes[pi];
+	struct art_tab *t;
+	char tbuf[WIKI_TITLE_MAX];
+	int resolved;
+
+	if (ti < 0 || ti >= ntabs)
+		return -1;
+	t = &tabs[ti];
+
+	/* Search/Bookmarks home tab: no article body in RAM. */
+	if (t->entry < 0) {
+		if (pn->loaded)
+			unload_pane(pi);
+		pn->tab = ti;
+		pn->loaded = 0;
+		busy_end();
+		return 0;
+	}
+
+	resolved = resolve_entry(t->entry, NULL, tbuf);
+	if (resolved < 0)
+		return -1;
+
+	if (bwin < 0)
+		busy_show("Loading article: ", tbuf[0] ? tbuf : t->title);
+
+	if (pn->loaded)
+		unload_pane(pi);
+
+	if (wiki_load_article(&pack, resolved, &pn->art) != 0) {
+		busy_end();
+		pn->tab = -1;
+		pn->loaded = 0;
+		return -1;
+	}
+	t->entry = resolved;
+	if (tbuf[0]) {
+		int i;
+		for (i = 0; i < WIKI_TITLE_MAX - 1 && tbuf[i]; i++)
+			t->title[i] = tbuf[i];
+		t->title[i] = '\0';
+	}
+	pn->tab = ti;
+	pn->loaded = 1;
+	layout_wrap(&pn->lay, &pn->art, pane_cols(pi));
+	pn->top_line = layout_line_for_offset(&pn->lay, t->scroll_off);
+	{
+		int rows = pane_rows(pi);
+		if (pn->top_line > pn->lay.nlines - rows && pn->lay.nlines > rows)
+			pn->top_line = pn->lay.nlines - rows;
+		if (pn->top_line < 0)
+			pn->top_line = 0;
+	}
+	busy_end();
+	return 0;
+}
+
+static void rewrap_pane(int pi)
+{
+	struct art_pane *pn = &panes[pi];
+	uint32_t off;
+	if (!pn->loaded)
+		return;
+	off = layout_offset_for_line(&pn->lay, pn->top_line);
+	layout_wrap(&pn->lay, &pn->art, pane_cols(pi));
+	pn->top_line = layout_line_for_offset(&pn->lay, off);
+	{
+		int rows = pane_rows(pi);
+		if (pn->top_line > pn->lay.nlines - rows && pn->lay.nlines > rows)
+			pn->top_line = pn->lay.nlines - rows;
+		if (pn->top_line < 0)
+			pn->top_line = 0;
+	}
+	if (pn->tab >= 0 && pn->tab < ntabs)
+		tabs[pn->tab].scroll_off = off;
+}
+
+static void rewrap_all(void)
+{
+	rewrap_pane(0);
+	if (split_on)
+		rewrap_pane(1);
+}
+
+static void update_art_title(void)
+{
+	char t[96];
+	struct art_pane *pn = fpane();
+	t[0] = '\0';
+	scat(t, "NugWiki");
+	if (pn->tab >= 0 && pn->tab < ntabs) {
+		scat(t, ": ");
+		scat(t, tabs[pn->tab].title);
+	}
+	if (art_win >= 0)
+		nug_title(art_win, t);
+}
+
+static int open_entry(int entry, int push, int new_tab)
+{
+	char tbuf[WIKI_TITLE_MAX];
+	int resolved, ti, pi;
+	struct art_pane *pn;
+
+	resolved = resolve_entry(entry, NULL, tbuf);
+	if (resolved < 0)
+		return -1;
+
+	pi = focus_pane;
+	pn = &panes[pi];
+
+	if (new_tab) {
+		if (ntabs >= ART_TAB_MAX) {
+			set_status("Too many tabs (max 8)");
+			busy_end();
+			return -1;
+		}
+		ti = ntabs++;
+		memset(&tabs[ti], 0, sizeof(tabs[ti]));
+		tabs[ti].entry = resolved;
+		{
+			int i;
+			for (i = 0; i < WIKI_TITLE_MAX - 1 && tbuf[i]; i++)
+				tabs[ti].title[i] = tbuf[i];
+			tabs[ti].title[i] = '\0';
+		}
+		/* If this pane already shows a tab, keep that stub; load new. */
+		if (pn->loaded)
+			unload_pane(pi);
+		pn->tab = ti;
+	} else {
+		/* Replace focused tab (link follow). */
+		if (pn->tab < 0 || pn->tab >= ntabs) {
+			if (ntabs >= ART_TAB_MAX) {
+				busy_end();
+				return -1;
+			}
+			ti = ntabs++;
+			memset(&tabs[ti], 0, sizeof(tabs[ti]));
+			pn->tab = ti;
+		} else {
+			ti = pn->tab;
+			if (push && pn->loaded && tabs[ti].entry >= 0)
+				tab_push_hist(&tabs[ti], tabs[ti].entry);
+		}
+		tabs[ti].entry = resolved;
+		{
+			int i;
+			for (i = 0; i < WIKI_TITLE_MAX - 1 && tbuf[i]; i++)
+				tabs[ti].title[i] = tbuf[i];
+			tabs[ti].title[i] = '\0';
+		}
+		tabs[ti].scroll_off = 0;
+	}
+
+	ensure_art_window();
+	if (load_pane_tab(pi, ti) != 0) {
+		set_status("Cannot load article");
+		return -1;
+	}
+	set_status(tabs[ti].title);
+	update_art_title();
+	draw_article();
+	return 0;
+}
+
+static int open_title(const char *title, int push, int new_tab)
+{
+	struct wiki_idx e;
+	int ent;
+
+	if (!pack_open)
+		return -1;
+	if (bwin < 0)
+		busy_show("Loading article: ", title);
+	ent = wiki_find_title(&pack, title, &e);
+	if (ent < 0) {
+		busy_end();
+		set_status("Not found");
+		draw_article();
+		return -1;
+	}
+	return open_entry(ent, push, new_tab);
+}
+
+static void close_tab_at(int ti)
+{
+	int p, i;
+
+	if (ti < 0 || ti >= ntabs)
+		return;
+	for (p = 0; p < 2; p++) {
+		if (panes[p].tab == ti)
+			unload_pane(p);
+	}
+	for (i = ti + 1; i < ntabs; i++)
+		tabs[i - 1] = tabs[i];
+	ntabs--;
+	for (p = 0; p < 2; p++) {
+		if (panes[p].tab > ti)
+			panes[p].tab--;
+		else if (panes[p].tab == ti)
+			panes[p].tab = -1;
+	}
+	if (ntabs == 0) {
+		/* Always keep one Search tab — never an empty window. */
+		unload_pane(0);
+		unload_pane(1);
+		panes[0].tab = panes[1].tab = -1;
+		split_on = 0;
+		focus_pane = 0;
+		open_home_tab();
+		return;
+	}
+	/* Focus a remaining tab in focus pane */
+	if (panes[focus_pane].tab < 0 || panes[focus_pane].tab >= ntabs) {
+		int pick = ti < ntabs ? ti : ntabs - 1;
+		panes[focus_pane].tab = pick;
+		load_pane_tab(focus_pane, pick);
+	} else if (!panes[focus_pane].loaded && !is_home_tab(panes[focus_pane].tab)) {
+		load_pane_tab(focus_pane, panes[focus_pane].tab);
+	} else if (is_home_tab(panes[focus_pane].tab)) {
+		load_pane_tab(focus_pane, panes[focus_pane].tab);
+	}
+	if (split_on) {
+		int other = 1 - focus_pane;
+		if (panes[other].tab < 0 || panes[other].tab >= ntabs) {
+			unload_pane(other);
+			panes[other].tab = -1;
+		} else if (!panes[other].loaded && panes[other].tab != panes[focus_pane].tab) {
+			load_pane_tab(other, panes[other].tab);
+		}
+	}
+	update_art_title();
+	draw_article();
+}
+
+static void switch_tab(int ti)
+{
+	int other;
+	if (ti < 0 || ti >= ntabs)
+		return;
+	other = 1 - focus_pane;
+	if (split_on && panes[other].tab == ti) {
+		/* Swap focus to the pane already showing it */
+		focus_pane = other;
+		update_art_title();
+		draw_article();
+		return;
+	}
+	if (panes[focus_pane].tab == ti && panes[focus_pane].loaded) {
+		draw_article();
+		return;
+	}
+	if (load_pane_tab(focus_pane, ti) != 0) {
+		set_status("Cannot load article");
+		return;
+	}
+	update_art_title();
+	draw_article();
+}
+
+static void go_back(void)
+{
+	struct art_pane *pn = fpane();
+	struct art_tab *t;
+	int prev;
+
+	if (pn->tab < 0 || pn->tab >= ntabs) {
+		open_home_tab();
+		return;
+	}
+	if (is_home_tab(pn->tab))
+		return;
+	t = &tabs[pn->tab];
+	if (t->nhist <= 0) {
+		close_tab_at(pn->tab);
+		return;
+	}
+	t->nhist--;
+	prev = t->hist[t->nhist];
+	t->entry = prev;
+	t->scroll_off = 0;
+	if (load_pane_tab(focus_pane, pn->tab) != 0)
+		set_status("Cannot load article");
+	else {
+		update_art_title();
+		draw_article();
+	}
+}
+
+static void go_random(void)
+{
+	struct wiki_idx e;
+	char tbuf[WIKI_TITLE_MAX];
+	uint32_t n;
+	int try, pick = -1;
+
+	if (!pack_open) {
+		set_status("Open a corpus first");
+		return;
+	}
+	n = pack.meta.n_entries;
+	if (n == 0)
+		return;
+	for (try = 0; try < 40; try++) {
+		pick = (int)((unsigned)rand() % n);
+		if (wiki_read_entry(&pack, pick, &e) != 0)
+			continue;
+		if (!(e.flags & WIKI_IDX_REDIRECT))
+			break;
+		pick = -1;
+	}
+	if (pick < 0)
+		return;
+	tbuf[0] = '\0';
+	if (wiki_read_title(&pack, &e, tbuf, sizeof(tbuf)) < 0)
+		scat(tbuf, "...");
+	busy_show("Loading article: ", tbuf);
+	open_entry(pick, 0, 1);
+}
+
+static void toggle_split(void)
+{
+	if (!split_on) {
+		if (ntabs < 1) {
+			set_status("Open an article first");
+			return;
+		}
+		split_on = 1;
+		if (panes[1].tab < 0 || panes[1].tab >= ntabs) {
+			/* Prefer a different tab than left */
+			int i, pick = -1;
+			for (i = 0; i < ntabs; i++) {
+				if (i != panes[0].tab) {
+					pick = i;
+					break;
+				}
+			}
+			if (pick >= 0) {
+				panes[1].tab = pick;
+				load_pane_tab(1, pick);
+			} else {
+				panes[1].tab = -1;
+				unload_pane(1);
+			}
+		} else if (!panes[1].loaded) {
+			load_pane_tab(1, panes[1].tab);
+		}
+	} else {
+		int keep = focus_pane;
+		if (keep == 0) {
+			unload_pane(1);
+			panes[1].tab = -1;
+		} else {
+			unload_pane(0);
+			panes[0] = panes[1];
+			memset(&panes[1], 0, sizeof(panes[1]));
+			wiki_article_init(&panes[1].art);
+			layout_init(&panes[1].lay);
+			panes[1].tab = -1;
+			panes[1].loaded = 0;
+		}
+		split_on = 0;
+		focus_pane = 0;
+		rewrap_pane(0);
+	}
+	update_art_title();
+	draw_article();
+}
+
+static void reorder_tab(int from, int to)
+{
+	struct art_tab tmp;
+	int p;
+
+	if (from < 0 || from >= ntabs || to < 0 || to >= ntabs || from == to)
+		return;
+	tmp = tabs[from];
+	if (from < to) {
+		int i;
+		for (i = from; i < to; i++)
+			tabs[i] = tabs[i + 1];
+	} else {
+		int i;
+		for (i = from; i > to; i--)
+			tabs[i] = tabs[i - 1];
+	}
+	tabs[to] = tmp;
+	for (p = 0; p < 2; p++) {
+		int t = panes[p].tab;
+		if (t == from)
+			panes[p].tab = to;
+		else if (from < to) {
+			if (t > from && t <= to)
+				panes[p].tab = t - 1;
+		} 		else {
+			if (t >= to && t < from)
+				panes[p].tab = t + 1;
+		}
+	}
+}
+
+static int restore_session(void)
+{
+	struct session_state s;
+	int i, ok = 0;
+
+	if (!pack_open)
+		return -1;
+	/* Restore whenever a session file exists. Prefs.save_tabs gates
+	 * writing; if prefs failed to persist but the session did, still
+	 * bring tabs back and re-enable the flag. */
+	if (session_load(&s) < 0)
+		return -1;
+	if (!prefs.save_tabs) {
+		prefs.save_tabs = 1;
+		prefs_save(&prefs);
+	}
+	ntabs = 0;
+	for (i = 0; i < s.ntabs && i < ART_TAB_MAX; i++) {
+		char tbuf[WIKI_TITLE_MAX];
+		int resolved;
+		memset(&tabs[ntabs], 0, sizeof(tabs[ntabs]));
+		if (s.tab[i].entry < 0) {
+			tabs[ntabs].entry = -1;
+			if (s.tab[i].title[0])
+				memcpy(tabs[ntabs].title, s.tab[i].title, WIKI_TITLE_MAX);
+			else {
+				tabs[ntabs].title[0] = 'S';
+				tabs[ntabs].title[1] = 'e';
+				tabs[ntabs].title[2] = 'a';
+				tabs[ntabs].title[3] = 'r';
+				tabs[ntabs].title[4] = 'c';
+				tabs[ntabs].title[5] = 'h';
+				tabs[ntabs].title[6] = '\0';
+			}
+			ntabs++;
+			ok = 1;
+			continue;
+		}
+		resolved = resolve_entry(s.tab[i].entry, NULL, tbuf);
+		if (resolved < 0)
+			continue;
+		tabs[ntabs].entry = resolved;
+		tabs[ntabs].scroll_off = s.tab[i].scroll_off;
+		if (s.tab[i].title[0])
+			memcpy(tabs[ntabs].title, s.tab[i].title, WIKI_TITLE_MAX);
+		else {
+			int j;
+			for (j = 0; j < WIKI_TITLE_MAX - 1 && tbuf[j]; j++)
+				tabs[ntabs].title[j] = tbuf[j];
+			tabs[ntabs].title[j] = '\0';
+		}
+		tabs[ntabs].nhist = s.tab[i].nhist;
+		if (tabs[ntabs].nhist > WIKI_HIST_MAX)
+			tabs[ntabs].nhist = WIKI_HIST_MAX;
+		memcpy(tabs[ntabs].hist, s.tab[i].hist,
+		       sizeof(int) * (size_t)tabs[ntabs].nhist);
+		ntabs++;
+		ok = 1;
+	}
+	if (!ok)
+		return -1;
+	div_pct = s.div_pct;
+	focus_pane = s.focus ? 1 : 0;
+	split_on = s.split && ntabs >= 1;
+	panes[0].tab = (s.pane0 >= 0 && s.pane0 < ntabs) ? s.pane0 : 0;
+	panes[1].tab = (s.pane1 >= 0 && s.pane1 < ntabs) ? s.pane1 : -1;
+	if (panes[1].tab == panes[0].tab)
+		panes[1].tab = -1;
+	ensure_art_window();
+	if (load_pane_tab(0, panes[0].tab) != 0) {
+		ntabs = 0;
+		return -1;
+	}
+	if (split_on && panes[1].tab >= 0)
+		load_pane_tab(1, panes[1].tab);
+	else
+		split_on = 0;
+	update_art_title();
+	draw_article();
+	return 0;
+}
+
+/* Switch to Search or Bookmarks inside a home tab (create one if needed). */
+static void focus_nav(int subtab)
+{
+	int i;
+
+	main_tab = (subtab == TAB_BOOKMARKS) ? TAB_BOOKMARKS : TAB_SEARCH;
+	sel_match = 0;
+	list_top = 0;
+	if (is_home_tab(fpane()->tab)) {
+		draw_article();
+		return;
+	}
+	for (i = 0; i < ntabs; i++) {
+		if (is_home_tab(i)) {
+			focus_pane = 0;
+			if (split_on && panes[1].tab == i)
+				focus_pane = 1;
+			switch_tab(i);
+			draw_article();
+			return;
+		}
+	}
+	open_home_tab();
+}
+
+/* ---- single window ---- */
 
 static void ensure_art_window(void)
 {
@@ -857,20 +1285,238 @@ static void ensure_art_window(void)
 		nug_min_size(art_win, 320, 180);
 }
 
-static void draw_article(void)
-{
-	int fw, fh, step, text_w, text_h, stride, r, i, rows, cols;
+#define TAB_CLOSE_W 14
+#define TAB_PLUS_W  18
 
-	if (art_win < 0 || !art_loaded)
+static int tab_width(void)
+{
+	int avail = art_ww - 8 - TAB_PLUS_W - 4;
+	int w = avail / (ntabs > 0 ? ntabs : 1);
+	if (w > 120)
+		w = 120;
+	if (w < 48)
+		w = 48;
+	return w;
+}
+
+/* Returns TAB_HIT_* or tab index (>=0). Sets tab_hit_ti for CLOSE. */
+static int tab_hit_test(int x, int y)
+{
+	int tw, i, x0, plus_x;
+
+	tab_hit_ti = -1;
+	if (y < 0 || y >= ART_TAB_H || ntabs <= 0)
+		return TAB_HIT_NONE;
+	tw = tab_width();
+	for (i = 0; i < ntabs; i++) {
+		x0 = 4 + i * tw;
+		if (x < x0 || x >= x0 + tw - 2)
+			continue;
+		/* Close box on the right of the tab */
+		if (x >= x0 + tw - 2 - TAB_CLOSE_W) {
+			tab_hit_ti = i;
+			return TAB_HIT_CLOSE;
+		}
+		return i;
+	}
+	plus_x = 4 + ntabs * tw;
+	if (x >= plus_x && x < plus_x + TAB_PLUS_W)
+		return TAB_HIT_PLUS;
+	return TAB_HIT_NONE;
+}
+
+static void draw_art_tab_strip(void)
+{
+	int i, tw, x, y = 2, h = ART_TAB_H - 4, plus_x;
+	int active0 = panes[0].tab;
+	int active1 = split_on ? panes[1].tab : -1;
+
+	if (ntabs <= 0)
 		return;
-	art_recompute();
+	tw = tab_width();
+	nug_fill(art_win, 0, 0, art_ww, ART_TAB_H, NUG_WHITE);
+	nug_fill(art_win, 0, ART_TAB_H - 1, art_ww, ART_TAB_H, NUG_BLACK);
+	for (i = 0; i < ntabs; i++) {
+		int active = (i == active0 || i == active1);
+		int n, cx;
+		x = 4 + i * tw;
+		if (active)
+			nug_fill(art_win, x, y, x + tw - 2, ART_TAB_H, NUG_WHITE);
+		else
+			nug_fill(art_win, x, y, x + tw - 2, y + h, NUG_GRAY);
+		nug_frame(art_win, x, y, x + tw - 2, ART_TAB_H);
+		n = (int)strlen(tabs[i].title);
+		{
+			int maxn = (tw - 8 - TAB_CLOSE_W) / nug_text_w(NUG_SYSTEM, "M", 1);
+			if (maxn < 1)
+				maxn = 1;
+			if (n > maxn)
+				n = maxn;
+		}
+		nug_text(art_win, x + 4, y + 3, NUG_SYSTEM, NUG_TEXT_BLACK,
+			 tabs[i].title, n);
+		/* Close "x" */
+		cx = x + tw - 2 - TAB_CLOSE_W + 3;
+		nug_text(art_win, cx, y + 3, NUG_SYSTEM, NUG_TEXT_BLACK, "x", 1);
+	}
+	plus_x = 4 + ntabs * tw;
+	nug_fill(art_win, plus_x, y, plus_x + TAB_PLUS_W - 2, ART_TAB_H, NUG_WHITE);
+	nug_frame(art_win, plus_x, y, plus_x + TAB_PLUS_W - 2, ART_TAB_H);
+	nug_text(art_win, plus_x + 4, y + 3, NUG_SYSTEM, NUG_TEXT_BLACK, "+", 1);
+}
+
+static void open_home_tab(void)
+{
+	int ti, pi;
+
+	if (ntabs >= ART_TAB_MAX) {
+		set_status("Too many tabs (max 8)");
+		draw_article();
+		return;
+	}
+	ti = ntabs++;
+	memset(&tabs[ti], 0, sizeof(tabs[ti]));
+	tabs[ti].entry = -1;
+	tabs[ti].title[0] = 'S';
+	tabs[ti].title[1] = 'e';
+	tabs[ti].title[2] = 'a';
+	tabs[ti].title[3] = 'r';
+	tabs[ti].title[4] = 'c';
+	tabs[ti].title[5] = 'h';
+	tabs[ti].title[6] = '\0';
+	/* title stays "Search"; main_tab (Search vs Bookmarks) is separate */
+	ensure_art_window();
+	pi = focus_pane;
+	if (!split_on)
+		pi = 0;
+	focus_pane = pi;
+	if (panes[pi].loaded)
+		unload_pane(pi);
+	panes[pi].tab = ti;
+	panes[pi].loaded = 0;
+	set_status("Type a title, then Return");
+	update_art_title();
+	draw_article();
+}
+
+static int home_list_rows(int pi)
+{
+	int x0, y0, x1, y1, h, rows;
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	h = (y1 - y0) - TAB_H - 8;
+	rows = h / ROW_H;
+	return rows > 1 ? rows : 1;
+}
+
+static void draw_home_pane(int pi)
+{
+	int x0, y0, x1, y1, i, y, rows, nitems, tw1, tw2, x, vis;
+	int tc = dark_mode() ? NUG_TEXT_WHITE : NUG_TEXT_BLACK;
+
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	nug_fill(art_win, x0, y0, x1, y1, dark_mode() ? NUG_BLACK : NUG_WHITE);
+
+	tw1 = nug_text_w(NUG_SYSTEM, "Search", 6) + 24;
+	tw2 = nug_text_w(NUG_SYSTEM, "Bookmarks", 9) + 24;
+	x = x0 + 4;
+	nug_fill(art_win, x0, y0, x1 - SBW, y0 + TAB_H, dark_mode() ? NUG_BLACK : NUG_WHITE);
+	nug_fill(art_win, x0, y0 + TAB_H - 1, x1 - SBW, y0 + TAB_H, NUG_BLACK);
+	if (main_tab == TAB_SEARCH)
+		nug_fill(art_win, x, y0 + 2, x + tw1, y0 + TAB_H, dark_mode() ? NUG_BLACK : NUG_WHITE);
+	else
+		nug_fill(art_win, x, y0 + 2, x + tw1, y0 + TAB_H - 4, NUG_GRAY);
+	nug_frame(art_win, x, y0 + 2, x + tw1, y0 + TAB_H);
+	nug_text(art_win, x + 12, y0 + 6, NUG_SYSTEM, tc, "Search", 6);
+	x += tw1 + 2;
+	if (main_tab == TAB_BOOKMARKS)
+		nug_fill(art_win, x, y0 + 2, x + tw2, y0 + TAB_H, dark_mode() ? NUG_BLACK : NUG_WHITE);
+	else
+		nug_fill(art_win, x, y0 + 2, x + tw2, y0 + TAB_H - 4, NUG_GRAY);
+	nug_frame(art_win, x, y0 + 2, x + tw2, y0 + TAB_H);
+	nug_text(art_win, x + 12, y0 + 6, NUG_SYSTEM, tc, "Bookmarks", 9);
+
+	rows = home_list_rows(pi);
+	if (main_tab == TAB_SEARCH) {
+		char prompt[96];
+		prompt[0] = '\0';
+		scat(prompt, "Search: ");
+		scat(prompt, query);
+		if (pi == focus_pane)
+			scat(prompt, "_");
+		nug_fill(art_win, x0, y0 + TAB_H, x1 - SBW, y0 + TAB_H + ROW_H + 4, NUG_GRAY);
+		nug_text(art_win, x0 + MX, y0 + TAB_H + 4, NUG_SYSTEM, NUG_TEXT_BLACK,
+			 prompt, (int)strlen(prompt));
+		nitems = searched ? nmatch : 0;
+		vis = rows - 1;
+		for (i = 0; i < nitems; i++) {
+			int row = i - list_top;
+			if (row < 0 || row >= vis)
+				continue;
+			y = y0 + TAB_H + ROW_H + 8 + row * ROW_H;
+			if (i == sel_match)
+				nug_fill(art_win, x0 + MX - 2, y - 1,
+					 x1 - SBW - 4, y + ROW_H - 2, NUG_GRAY);
+			nug_text(art_win, x0 + MX, y, NUG_SYSTEM, tc,
+				 match_title[i], (int)strlen(match_title[i]));
+		}
+		if (!searched && query_len == 0) {
+			nug_text(art_win, x0 + MX, y0 + TAB_H + ROW_H + 12, NUG_SYSTEM, tc,
+				 "Type a title, then press Return.", 32);
+		}
+		draw_scrollbar(art_win, x1, art_wh, y0 + TAB_H,
+			       nitems > 0 ? nitems : 1, vis > 0 ? vis : 1, list_top);
+	} else {
+		nitems = bms.n;
+		vis = rows;
+		for (i = 0; i < nitems; i++) {
+			int row = i - list_top;
+			if (row < 0 || row >= vis)
+				continue;
+			y = y0 + TAB_H + 6 + row * ROW_H;
+			if (i == sel_match)
+				nug_fill(art_win, x0 + MX - 2, y - 1,
+					 x1 - SBW - 4, y + ROW_H - 2, NUG_GRAY);
+			nug_text(art_win, x0 + MX, y, NUG_SYSTEM, tc,
+				 bms.item[i].title, (int)strlen(bms.item[i].title));
+		}
+		if (nitems == 0) {
+			nug_text(art_win, x0 + MX, y0 + TAB_H + 12, NUG_SYSTEM, tc,
+				 "No bookmarks yet. Cmd-D while reading.", 38);
+		}
+		draw_scrollbar(art_win, x1, art_wh, y0 + TAB_H,
+			       nitems > 0 ? nitems : 1, vis > 0 ? vis : 1, list_top);
+	}
+	if (pi == focus_pane)
+		nug_frame(art_win, x0, y0, x1, y1);
+}
+
+static void draw_pane_content(int pi)
+{
+	struct art_pane *pn = &panes[pi];
+	int x0, y0, x1, y1, fw, fh, step, text_w, text_h, stride, r, i, rows;
+	int ox, oy;
+
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	if (is_home_tab(pn->tab)) {
+		draw_home_pane(pi);
+		return;
+	}
+	if (!pn->loaded) {
+		nug_fill(art_win, x0, y0, x1, y1, dark_mode() ? NUG_BLACK : NUG_WHITE);
+		if (pi == focus_pane)
+			nug_text(art_win, x0 + MX, y0 + MY, NUG_SYSTEM,
+				 dark_mode() ? NUG_TEXT_WHITE : NUG_TEXT_BLACK,
+				 "Open an article", 15);
+		return;
+	}
 	fw = fonts[cur_font()].w;
 	fh = fonts[cur_font()].h;
 	step = fh + LINE_GAP;
-	rows = art_rows();
-	cols = art_cols();
-	text_w = art_ww - SBW - MX * 2;
-	text_h = art_wh - chrome_bot - MY * 2;
+	rows = pane_rows(pi);
+	text_w = (x1 - x0) - SBW - MX * 2;
+	text_h = (y1 - y0) - MY * 2;
+	ox = x0 + MX;
+	oy = y0 + MY;
 
 	stride = ensure_page_bm(text_w + 2, text_h + 2);
 	if (!stride || !page_bm)
@@ -878,13 +1524,13 @@ static void draw_article(void)
 	bm_clear(page_bm, stride, text_h + 2);
 
 	for (r = 0; r < rows; r++) {
-		int li = top_line + r;
+		int li = pn->top_line + r;
 		int py = r * step;
 		const struct wrap_line *wl;
 
-		if (li >= lay.nlines || py + fh > text_h)
+		if (li >= pn->lay.nlines || py + fh > text_h)
 			break;
-		wl = &lay.lines[li];
+		wl = &pn->lay.lines[li];
 		if (wl->flags & LINE_BLANK)
 			continue;
 		for (i = 0; i < (int)wl->len; i++) {
@@ -893,8 +1539,8 @@ static void draw_article(void)
 			if (px + fw > text_w)
 				break;
 			draw_glyph(page_bm, stride, px, py,
-				   (unsigned char)art.text[idx],
-				   art.style[idx], cur_font());
+				   (unsigned char)pn->art.text[idx],
+				   pn->art.style[idx], cur_font());
 		}
 		if (wl->flags & LINE_HEADING) {
 			int x, uy = py + fh;
@@ -908,59 +1554,120 @@ static void draw_article(void)
 			page_bm[i] ^= 0xffffu;
 	}
 
-	nug_fill(art_win, 0, 0, art_ww, art_wh, dark_mode() ? NUG_BLACK : NUG_WHITE);
-	nug_bits(art_win, MX, MY, text_w, text_h, page_bm, NUG_COPY);
-	draw_scrollbar(art_win, art_ww, art_wh, 0, lay.nlines, rows, top_line);
+	nug_fill(art_win, x0, y0, x1, y1, dark_mode() ? NUG_BLACK : NUG_WHITE);
+	nug_bits(art_win, ox, oy, text_w, text_h, page_bm, NUG_COPY);
+	/* scrollbar for this pane: fake W as x1 relative */
 	{
+		int local_w = x1 - x0;
+		/* draw_scrollbar uses W - SBW; temporarily draw into pane */
+		int save_chrome = chrome_bot;
+		/* Manual scrollbar in pane coordinates by temporarily
+		 * adjusting — use a clipped approach: draw at art_win with
+		 * x0 offset via fill math. */
+		draw_scrollbar(art_win, x1, art_wh, y0, pn->lay.nlines, rows, pn->top_line);
+		/* draw_scrollbar puts bar at W-SBW..W; we passed x1 as W so bar
+		 * is at x1-SBW — correct for the pane. But it also fills y1 using
+		 * art_wh - chrome_bot which matches pane y1. Good. */
+		(void)local_w;
+		(void)save_chrome;
+	}
+	if (pi == focus_pane) {
+		nug_frame(art_win, x0, y0, x1, y1);
+	}
+}
+
+static void draw_article(void)
+{
+	if (art_win < 0)
+		return;
+	art_recompute();
+	nug_fill(art_win, 0, 0, art_ww, art_wh, dark_mode() ? NUG_BLACK : NUG_WHITE);
+	draw_art_tab_strip();
+	draw_pane_content(0);
+	if (split_on) {
+		int mid = split_x();
+		nug_fill(art_win, mid, content_top(), mid + DIV_W, art_wh - chrome_bot, NUG_GRAY);
+		nug_fill(art_win, mid + 1, content_top(), mid + 2, art_wh - chrome_bot, NUG_BLACK);
+		draw_pane_content(1);
+	}
+	{
+		struct art_pane *pn = fpane();
 		char buf[96], nbuf[16];
 		buf[0] = '\0';
-		scat(buf, art.title);
-		scat(buf, "  ");
-		fmt_uint(nbuf, (unsigned long)(top_line + 1));
-		scat(buf, nbuf);
-		scat(buf, "/");
-		fmt_uint(nbuf, (unsigned long)(lay.nlines > 0 ? lay.nlines : 1));
-		scat(buf, nbuf);
+		if (is_home_tab(pn->tab)) {
+			if (main_tab == TAB_SEARCH) {
+				if (searched) {
+					fmt_uint(nbuf, (unsigned long)nmatch);
+					scat(buf, nbuf);
+					scat(buf, " matches");
+				} else {
+					scat(buf, "Type a title, then Return");
+				}
+			} else {
+				fmt_uint(nbuf, (unsigned long)bms.n);
+				scat(buf, nbuf);
+				scat(buf, " bookmarks");
+			}
+		} else if (pn->loaded && pn->tab >= 0 && pn->tab < ntabs) {
+			scat(buf, tabs[pn->tab].title);
+			scat(buf, "  ");
+			fmt_uint(nbuf, (unsigned long)(pn->top_line + 1));
+			scat(buf, nbuf);
+			scat(buf, "/");
+			fmt_uint(nbuf, (unsigned long)(pn->lay.nlines > 0 ? pn->lay.nlines : 1));
+			scat(buf, nbuf);
+		} else {
+			scat(buf, "NugWiki");
+		}
 		set_status(buf);
 	}
 	draw_status_bar(art_win, art_ww, art_wh);
 	update_art_pointers();
 	nug_show();
-	(void)cols;
 }
 
 static void update_art_pointers(void)
 {
 	short areas[5 * PTR_MAX];
-	int n = 0, r, rows, fw, fh, step;
+	int n = 0, r, rows, fw, fh, step, pi;
+	struct art_pane *pn;
+	int x0, y0, x1, y1;
 
-	if (art_win < 0)
+	if (art_win < 0) {
 		return;
-	if (prefs.link_click != LINK_CLICK_SINGLE || !art_loaded) {
+	}
+	if (prefs.link_click != LINK_CLICK_SINGLE) {
 		nug_pointer_areas(art_win, NULL, 0);
 		return;
 	}
+	pi = focus_pane;
+	pn = &panes[pi];
+	if (!pn->loaded) {
+		nug_pointer_areas(art_win, NULL, 0);
+		return;
+	}
+	pane_rect(pi, &x0, &y0, &x1, &y1);
 	fw = fonts[cur_font()].w;
 	fh = fonts[cur_font()].h;
 	step = fh + LINE_GAP;
-	rows = art_rows();
+	rows = pane_rows(pi);
 	for (r = 0; r < rows && n < PTR_MAX; r++) {
-		int li = top_line + r;
+		int li = pn->top_line + r;
 		const struct wrap_line *wl;
 		uint32_t lo, hi;
-		int i, link;
+		int link;
 
-		if (li >= lay.nlines)
+		if (li >= pn->lay.nlines)
 			break;
-		wl = &lay.lines[li];
+		wl = &pn->lay.lines[li];
 		if (wl->flags & LINE_BLANK || wl->len == 0)
 			continue;
 		lo = wl->off;
 		hi = wl->off + wl->len;
-		for (link = 0; link < art.nlinks && n < PTR_MAX; link++) {
-			uint32_t a = art.links[link].start;
-			uint32_t b = art.links[link].end;
-			int x0, x1;
+		for (link = 0; link < pn->art.nlinks && n < PTR_MAX; link++) {
+			uint32_t a = pn->art.links[link].start;
+			uint32_t b = pn->art.links[link].end;
+			int lx0, lx1;
 
 			if (b <= lo || a >= hi)
 				continue;
@@ -968,15 +1675,14 @@ static void update_art_pointers(void)
 				a = lo;
 			if (b > hi)
 				b = hi;
-			x0 = MX + (int)(a - wl->off) * fw;
-			x1 = MX + (int)(b - wl->off) * fw;
-			areas[n * 5 + 0] = (short)x0;
-			areas[n * 5 + 1] = (short)(MY + r * step);
-			areas[n * 5 + 2] = (short)x1;
-			areas[n * 5 + 3] = (short)(MY + r * step + fh);
+			lx0 = x0 + MX + (int)(a - wl->off) * fw;
+			lx1 = x0 + MX + (int)(b - wl->off) * fw;
+			areas[n * 5 + 0] = (short)lx0;
+			areas[n * 5 + 1] = (short)(y0 + MY + r * step);
+			areas[n * 5 + 2] = (short)lx1;
+			areas[n * 5 + 3] = (short)(y0 + MY + r * step + fh);
 			areas[n * 5 + 4] = NUG_PTR_HAND;
 			n++;
-			(void)i;
 		}
 	}
 	nug_pointer_areas(art_win, areas, n);
@@ -984,63 +1690,63 @@ static void update_art_pointers(void)
 
 static void art_scroll_by(int delta)
 {
-	int rows = art_rows();
-	if (!art_loaded)
+	struct art_pane *pn = fpane();
+	int rows = pane_rows(focus_pane);
+	if (!pn->loaded)
 		return;
-	top_line += delta;
-	if (top_line < 0)
-		top_line = 0;
-	if (lay.nlines <= rows)
-		top_line = 0;
-	else if (top_line > lay.nlines - rows)
-		top_line = lay.nlines - rows;
+	pn->top_line += delta;
+	if (pn->top_line < 0)
+		pn->top_line = 0;
+	if (pn->lay.nlines <= rows)
+		pn->top_line = 0;
+	else if (pn->top_line > pn->lay.nlines - rows)
+		pn->top_line = pn->lay.nlines - rows;
+	if (pn->tab >= 0 && pn->tab < ntabs)
+		tabs[pn->tab].scroll_off = layout_offset_for_line(&pn->lay, pn->top_line);
 	draw_article();
 }
 
 static void art_scroll_page(int dir)
 {
-	int rows = art_rows();
+	int rows = pane_rows(focus_pane);
 	int step = rows > PAGE_KEEP ? rows - PAGE_KEEP : 1;
 	art_scroll_by(dir * step);
 }
 
-static void rewrap_article(void)
+static int link_at_offset(struct art_pane *pn, uint32_t off)
 {
-	uint32_t off = art_loaded ? layout_offset_for_line(&lay, top_line) : 0;
-	if (!art_loaded)
-		return;
-	layout_wrap(&lay, &art, art_cols());
-	top_line = layout_line_for_offset(&lay, off);
-	{
-		int rows = art_rows();
-		if (top_line > lay.nlines - rows && lay.nlines > rows)
-			top_line = lay.nlines - rows;
-		if (top_line < 0)
-			top_line = 0;
+	int i;
+	for (i = 0; i < pn->art.nlinks; i++) {
+		if (off >= pn->art.links[i].start && off < pn->art.links[i].end)
+			return i;
 	}
+	return -1;
 }
 
-static uint32_t xy_to_offset(int x, int y)
+static uint32_t xy_to_offset(int pi, int x, int y)
 {
+	struct art_pane *pn = &panes[pi];
+	int x0, y0, x1, y1;
 	int fw = fonts[cur_font()].w;
 	int step = fonts[cur_font()].h + LINE_GAP;
 	int row, li, col;
 	const struct wrap_line *wl;
 
-	if (!art_loaded || lay.nlines == 0)
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	if (!pn->loaded || pn->lay.nlines == 0)
 		return 0;
-	row = (y - MY) / step;
+	row = (y - (y0 + MY)) / step;
 	if (row < 0)
 		row = 0;
-	if (row >= art_rows())
-		row = art_rows() - 1;
-	li = top_line + row;
-	if (li >= lay.nlines)
-		li = lay.nlines - 1;
-	wl = &lay.lines[li];
+	if (row >= pane_rows(pi))
+		row = pane_rows(pi) - 1;
+	li = pn->top_line + row;
+	if (li >= pn->lay.nlines)
+		li = pn->lay.nlines - 1;
+	wl = &pn->lay.lines[li];
 	if (wl->flags & LINE_BLANK)
 		return wl->off;
-	col = (x - MX) / fw;
+	col = (x - (x0 + MX)) / fw;
 	if (col < 0)
 		col = 0;
 	if (col > (int)wl->len)
@@ -1050,7 +1756,7 @@ static uint32_t xy_to_offset(int x, int y)
 	return wl->off + (uint32_t)col;
 }
 
-/* ---- settings (two-pane: nav left, view right) ---- */
+/* ---- settings ---- */
 
 static int sw_row_h(void)
 {
@@ -1067,10 +1773,10 @@ static void sw_draw_btn(int which, int on)
 	nug_fill(swin, x, y, x + SW_BTN_W, y + SW_BTN_H, on ? NUG_BLACK : NUG_WHITE);
 	nug_frame(swin, x, y, x + SW_BTN_W, y + SW_BTN_H);
 	if (which)
-		nug_frame(swin, x - 2, y - 2, x + SW_BTN_W + 2, y + SW_BTN_H + 2);
+		nug_frame(swin, x - 1, y - 1, x + SW_BTN_W + 1, y + SW_BTN_H + 1);
 	tw = nug_text_w(NUG_SYSTEM, lab, (int)strlen(lab));
-	nug_text(swin, x + (SW_BTN_W - tw) / 2, y + (SW_BTN_H - nug_font_h(NUG_SYSTEM)) / 2,
-		 NUG_SYSTEM, on ? NUG_TEXT_WHITE : NUG_TEXT_BLACK, lab, (int)strlen(lab));
+	nug_text(swin, x + (SW_BTN_W - tw) / 2, y + 3, NUG_SYSTEM,
+		 on ? NUG_TEXT_WHITE : NUG_TEXT_BLACK, lab, (int)strlen(lab));
 }
 
 static void sw_radio(int x, int y, int on, const char *lab)
@@ -1096,7 +1802,6 @@ static void sw_draw(void)
 	nug_fill(swin, 0, 0, SW_W, SW_H, NUG_WHITE);
 	nug_fill(swin, SW_MID, 8, SW_MID + 1, SW_BTN_Y - 10, NUG_BLACK);
 
-	/* Left pane: navigation */
 	sw_heading(lx, 8, "Scroll speed");
 	y = SW_ROW0;
 	for (i = 0; i < 4; i++) {
@@ -1128,7 +1833,6 @@ static void sw_draw(void)
 	y += rh;
 	sw_radio(lx, y, sw_link_pick == LINK_CLICK_DOUBLE, "Double click");
 
-	/* Right pane: view */
 	sw_heading(rx, 8, "Font");
 	y = SW_ROW0;
 	for (i = 0; i < 4; i++)
@@ -1140,6 +1844,13 @@ static void sw_draw(void)
 	sw_radio(rx, y, sw_dark_pick == 0, "Light");
 	y += rh;
 	sw_radio(rx, y, sw_dark_pick == 1, "Dark");
+
+	y += rh + 4;
+	sw_heading(rx, y, "Session");
+	y += rh;
+	sw_radio(rx, y, sw_save_pick == 1, "Save tabs on quit");
+	y += rh;
+	sw_radio(rx, y, sw_save_pick == 0, "Don't save tabs");
 
 	sw_draw_btn(0, sw_held == 0);
 	sw_draw_btn(1, sw_held == 1);
@@ -1166,11 +1877,12 @@ static void settings_open(void)
 	sw_link_pick = prefs.link_click;
 	sw_font_pick = prefs.font;
 	sw_dark_pick = prefs.dark_mode;
+	sw_save_pick = prefs.save_tabs ? 1 : 0;
 	sw_held = -1;
 	swin = nug_window(SW_W, SW_H, NUG_REDRAWS, "NugWiki Settings");
 	if (swin < 0) {
 		set_status("Too many windows");
-		draw_main();
+		draw_article();
 		return;
 	}
 	sw_draw();
@@ -1184,65 +1896,56 @@ static void settings_apply(void)
 	prefs.link_click = sw_link_pick;
 	prefs.font = sw_font_pick;
 	prefs.dark_mode = sw_dark_pick;
-	if (prefs_save(&prefs) < 0)
-		set_status("Couldn't save (is Home mounted?)");
-	else
+	prefs.save_tabs = sw_save_pick ? 1 : 0;
+	if (prefs_save(&prefs) < 0) {
+		set_status("Couldn't save settings");
+	} else if (!prefs.save_tabs) {
+		session_remove();
 		set_status("Settings saved");
-	settings_close();
-	draw_main();
-	if (art_win >= 0 && art_loaded) {
-		if (font_changed)
-			rewrap_article();
-		draw_article();
+	} else {
+		maybe_save_session();
+		set_status("Settings saved");
 	}
+	settings_close();
+	if (font_changed)
+		rewrap_all();
+	draw_article();
 }
 
 static int settings_event(struct nug_event *e)
 {
-	int i, rh, y, row, left;
+	int rh, y, i, lx = SW_LEFT_X, rx = SW_RIGHT_X;
 
 	if (swin < 0 || e->win != swin)
 		return 0;
+	rh = sw_row_h();
 	switch (e->type) {
-	case NUG_EXPOSE:
-		sw_draw();
-		return 1;
 	case NUG_CLOSED:
 		settings_close();
 		return 1;
-	case NUG_KEY:
-		if (e->n == 1 && e->key[0] == 27) {
-			settings_close();
-			return 1;
-		}
-		if (e->n == 1 && (e->key[0] == '\r' || e->key[0] == '\n')) {
-			settings_apply();
-			return 1;
-		}
+	case NUG_EXPOSE:
+		sw_draw();
 		return 1;
 	case NUG_DOWN:
-		rh = sw_row_h();
+		sw_held = -1;
 		if (e->y >= SW_BTN_Y && e->y < SW_BTN_Y + SW_BTN_H) {
-			if (e->x >= SW_CANCEL_X && e->x < SW_CANCEL_X + SW_BTN_W) {
+			if (e->x >= SW_CANCEL_X && e->x < SW_CANCEL_X + SW_BTN_W)
 				sw_held = 0;
-				sw_draw();
-			} else if (e->x >= SW_OK_X && e->x < SW_OK_X + SW_BTN_W) {
+			else if (e->x >= SW_OK_X && e->x < SW_OK_X + SW_BTN_W)
 				sw_held = 1;
-				sw_draw();
-			}
+			sw_draw();
 			return 1;
 		}
-		left = (e->x < SW_MID);
-		if (left) {
+		if (e->x < SW_MID) {
+			y = SW_ROW0;
 			for (i = 0; i < 4; i++) {
-				y = SW_ROW0 + i * rh;
-				if (e->y >= y && e->y < y + rh) {
+				if (e->y >= y + i * rh && e->y < y + (i + 1) * rh) {
 					sw_scroll_pick = sw_scroll_opts[i];
 					sw_draw();
 					return 1;
 				}
 			}
-			y = SW_ROW0 + 4 * rh + 6 + rh; /* first Open to */
+			y = SW_ROW0 + 4 * rh + 6 + rh;
 			if (e->y >= y && e->y < y + rh) {
 				sw_start_pick = START_TAB_SEARCH;
 				sw_draw();
@@ -1254,7 +1957,7 @@ static int settings_event(struct nug_event *e)
 				sw_draw();
 				return 1;
 			}
-			y += rh + 4 + rh; /* first Follow links */
+			y += rh + 4 + rh;
 			if (e->y >= y && e->y < y + rh) {
 				sw_link_pick = LINK_CLICK_SINGLE;
 				sw_draw();
@@ -1267,15 +1970,15 @@ static int settings_event(struct nug_event *e)
 				return 1;
 			}
 		} else {
+			y = SW_ROW0;
 			for (i = 0; i < 4; i++) {
-				row = SW_ROW0 + i * rh;
-				if (e->y >= row && e->y < row + rh) {
+				if (e->y >= y + i * rh && e->y < y + (i + 1) * rh) {
 					sw_font_pick = i;
 					sw_draw();
 					return 1;
 				}
 			}
-			y = SW_ROW0 + 4 * rh + 6 + rh; /* Light */
+			y = SW_ROW0 + 4 * rh + 6 + rh;
 			if (e->y >= y && e->y < y + rh) {
 				sw_dark_pick = 0;
 				sw_draw();
@@ -1287,7 +1990,21 @@ static int settings_event(struct nug_event *e)
 				sw_draw();
 				return 1;
 			}
+			y += rh + 4 + rh;
+			if (e->y >= y && e->y < y + rh) {
+				sw_save_pick = 1;
+				sw_draw();
+				return 1;
+			}
+			y += rh;
+			if (e->y >= y && e->y < y + rh) {
+				sw_save_pick = 0;
+				sw_draw();
+				return 1;
+			}
 		}
+		(void)lx;
+		(void)rx;
 		return 1;
 	case NUG_UP:
 		if (sw_held == 0) {
@@ -1306,117 +2023,31 @@ static int settings_event(struct nug_event *e)
 
 /* ---- input handlers ---- */
 
-static void main_open_selected(void)
+/* from_home: open into the focused home tab (replace Search with article).
+ * otherwise open a brand-new article tab (main window / + flow). */
+static void main_open_selected(int from_home)
 {
+	int as_new = from_home ? 0 : 1;
+
 	if (main_tab == TAB_SEARCH) {
 		if (searched && nmatch > 0 && sel_match < nmatch) {
 			busy_show("Loading article: ", match_title[sel_match]);
-			open_entry(match_idx[sel_match], 1);
+			open_entry(match_idx[sel_match], 0, as_new);
 		}
 	} else {
 		if (bms.n > 0 && sel_match < bms.n)
-			open_title(bms.item[sel_match].title, 1);
+			open_title(bms.item[sel_match].title, 0, as_new);
 	}
-}
-
-static void main_list_scroll(int delta)
-{
-	int rows = main_list_rows();
-	int nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
-	int vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
-
-	list_top += delta;
-	if (list_top < 0)
-		list_top = 0;
-	if (nitems <= vis)
-		list_top = 0;
-	else if (list_top > nitems - vis)
-		list_top = nitems - vis;
-	draw_main();
-}
-
-static void handle_key_main(const char *k, int n)
-{
-	int i, nitems, vis, rows;
-
-	if (n <= 0)
-		return;
-	rows = main_list_rows();
-	vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
-	nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
-
-	if (k[0] == 27 && n >= 3 && k[1] == '[') {
-		if (k[2] == 'A') {
-			if (sel_match > 0)
-				sel_match--;
-			if (sel_match < list_top)
-				list_top = sel_match;
-			draw_main();
-			return;
-		}
-		if (k[2] == 'B') {
-			if (sel_match + 1 < nitems)
-				sel_match++;
-			if (sel_match >= list_top + vis)
-				list_top = sel_match - vis + 1;
-			draw_main();
-			return;
-		}
-	}
-	if (k[0] == '\r' || k[0] == '\n') {
-		if (main_tab == TAB_SEARCH) {
-			if (!searched || strcmp(last_search_q, query) != 0) {
-				run_search();
-				memcpy(last_search_q, query, sizeof(last_search_q));
-				draw_main();
-			} else if (nmatch > 0) {
-				main_open_selected();
-			}
-			return;
-		}
-		main_open_selected();
-		return;
-	}
-	if (main_tab == TAB_BOOKMARKS && (k[0] == 8 || k[0] == 127)) {
-		if (bms.n > 0 && sel_match < bms.n) {
-			bm_del(&bms, sel_match);
-			if (sel_match >= bms.n && sel_match > 0)
-				sel_match--;
-			set_status("Bookmark removed");
-			draw_main();
-		}
-		return;
-	}
-	if (main_tab != TAB_SEARCH)
-		return;
-	if (k[0] == 8 || k[0] == 127) {
-		if (query_len > 0) {
-			query_len--;
-			query[query_len] = '\0';
-			searched = 0;
-			nmatch = 0;
-			last_search_q[0] = '\0';
-		}
-		draw_main();
-		return;
-	}
-	for (i = 0; i < n; i++) {
-		char c = k[i];
-		if (c >= 32 && c < 127 && query_len < (int)sizeof(query) - 1) {
-			query[query_len++] = c;
-			query[query_len] = '\0';
-			searched = 0;
-			nmatch = 0;
-			last_search_q[0] = '\0';
-		}
-	}
-	draw_main();
 }
 
 static void handle_key_art(const char *k, int n)
 {
 	if (n <= 0)
 		return;
+	if (is_home_tab(fpane()->tab)) {
+		handle_key_home(k, n);
+		return;
+	}
 	if (k[0] == 27 && n >= 3 && k[1] == '[') {
 		if (k[2] == 'A') {
 			art_scroll_by(-prefs.scroll_lines);
@@ -1454,13 +2085,18 @@ static void handle_key_art(const char *k, int n)
 		prefs_save(&prefs);
 		draw_article();
 		break;
+	case 'w':
+	case 'W':
+		if (fpane()->tab >= 0)
+			close_tab_at(fpane()->tab);
+		break;
 	case '1':
 	case '2':
 	case '3':
 	case '4':
 		prefs.font = k[0] - '1';
 		prefs_save(&prefs);
-		rewrap_article();
+		rewrap_all();
 		draw_article();
 		break;
 	default:
@@ -1468,61 +2104,203 @@ static void handle_key_art(const char *k, int n)
 	}
 }
 
-static void on_click_main(int x, int y, int clicks)
+static void home_list_scroll(int pi, int delta)
 {
-	int tw1 = nug_text_w(NUG_SYSTEM, "Search", 6) + 24;
-	int tw2 = nug_text_w(NUG_SYSTEM, "Bookmarks", 9) + 24;
-	int rows = main_list_rows();
-	int vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
+	int rows = home_list_rows(pi);
 	int nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
-	int y0 = TAB_H;
+	int vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
 
-	if (y >= main_wh - chrome_bot)
-		return;
-	if (y < TAB_H) {
-		if (x >= 4 && x < 4 + tw1)
-			set_tab(TAB_SEARCH);
-		else if (x >= 4 + tw1 + 2 && x < 4 + tw1 + 2 + tw2)
-			set_tab(TAB_BOOKMARKS);
+	list_top += delta;
+	if (list_top < 0)
+		list_top = 0;
+	if (nitems <= vis)
+		list_top = 0;
+	else if (list_top > nitems - vis)
+		list_top = nitems - vis;
+	draw_article();
+}
+
+static void on_click_home(int pi, int x, int y, int clicks)
+{
+	int x0, y0, x1, y1, tw1, tw2, rows, vis, nitems;
+
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	tw1 = nug_text_w(NUG_SYSTEM, "Search", 6) + 24;
+	tw2 = nug_text_w(NUG_SYSTEM, "Bookmarks", 9) + 24;
+	if (y >= y0 && y < y0 + TAB_H) {
+		if (x >= x0 + 4 && x < x0 + 4 + tw1) {
+			main_tab = TAB_SEARCH;
+			sel_match = 0;
+			list_top = 0;
+			draw_article();
+		} else if (x >= x0 + 4 + tw1 + 2 && x < x0 + 4 + tw1 + 2 + tw2) {
+			main_tab = TAB_BOOKMARKS;
+			sel_match = 0;
+			list_top = 0;
+			draw_article();
+		}
 		return;
 	}
-	if (x >= main_ww - SBW) {
-		int hit = bar_hit(y, main_wh, y0, nitems > 0 ? nitems : 1, vis, list_top);
+	rows = home_list_rows(pi);
+	vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
+	nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
+	if (x >= x1 - SBW && x < x1) {
+		int hit = bar_hit(y, art_wh, y0 + TAB_H, nitems > 0 ? nitems : 1, vis, list_top);
 		if (hit == H_UP)
-			main_list_scroll(-prefs.scroll_lines);
+			home_list_scroll(pi, -prefs.scroll_lines);
 		else if (hit == H_DN)
-			main_list_scroll(prefs.scroll_lines);
+			home_list_scroll(pi, prefs.scroll_lines);
 		else if (hit == H_PUP)
-			main_list_scroll(-(vis > 1 ? vis - 1 : 1));
+			home_list_scroll(pi, -(vis > 1 ? vis - 1 : 1));
 		else if (hit == H_PDN)
-			main_list_scroll(vis > 1 ? vis - 1 : 1);
+			home_list_scroll(pi, vis > 1 ? vis - 1 : 1);
 		return;
 	}
 	{
 		int row;
 		if (main_tab == TAB_SEARCH)
-			row = (y - (TAB_H + ROW_H + 8)) / ROW_H + list_top;
+			row = (y - (y0 + TAB_H + ROW_H + 8)) / ROW_H + list_top;
 		else
-			row = (y - (TAB_H + 6)) / ROW_H + list_top;
+			row = (y - (y0 + TAB_H + 6)) / ROW_H + list_top;
 		if (row >= 0 && row < nitems) {
 			sel_match = row;
 			if (clicks >= 2)
-				main_open_selected();
+				main_open_selected(1);
 			else
-				draw_main();
+				draw_article();
 		}
 	}
 }
 
+static void handle_key_home(const char *k, int n)
+{
+	int i, nitems, vis, rows;
+
+	if (n <= 0)
+		return;
+	rows = home_list_rows(focus_pane);
+	vis = (main_tab == TAB_SEARCH) ? rows - 1 : rows;
+	nitems = (main_tab == TAB_SEARCH) ? (searched ? nmatch : 0) : bms.n;
+
+	if (k[0] == 27 && n >= 3 && k[1] == '[') {
+		if (k[2] == 'A') {
+			if (sel_match > 0)
+				sel_match--;
+			if (sel_match < list_top)
+				list_top = sel_match;
+			draw_article();
+			return;
+		}
+		if (k[2] == 'B') {
+			if (sel_match + 1 < nitems)
+				sel_match++;
+			if (sel_match >= list_top + vis)
+				list_top = sel_match - vis + 1;
+			draw_article();
+			return;
+		}
+	}
+	if (k[0] == '\r' || k[0] == '\n') {
+		if (main_tab == TAB_SEARCH) {
+			if (!searched || strcmp(last_search_q, query) != 0) {
+				run_search();
+				memcpy(last_search_q, query, sizeof(last_search_q));
+				draw_article();
+			} else if (nmatch > 0) {
+				main_open_selected(1);
+			}
+			return;
+		}
+		main_open_selected(1);
+		return;
+	}
+	if (main_tab == TAB_BOOKMARKS && (k[0] == 8 || k[0] == 127)) {
+		if (bms.n > 0 && sel_match < bms.n) {
+			bm_del(&bms, sel_match);
+			if (sel_match >= bms.n && sel_match > 0)
+				sel_match--;
+			set_status("Bookmark removed");
+			draw_article();
+		}
+		return;
+	}
+	if (main_tab != TAB_SEARCH)
+		return;
+	if (k[0] == 8 || k[0] == 127) {
+		if (query_len > 0) {
+			query_len--;
+			query[query_len] = '\0';
+			searched = 0;
+			nmatch = 0;
+			last_search_q[0] = '\0';
+		}
+		draw_article();
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		char c = k[i];
+		if (c >= 32 && c < 127 && query_len < (int)sizeof(query) - 1) {
+			query[query_len++] = c;
+			query[query_len] = '\0';
+			searched = 0;
+			nmatch = 0;
+			last_search_q[0] = '\0';
+		}
+	}
+	draw_article();
+}
+
 static void on_click_art(int x, int y, int clicks)
 {
-	int y0 = 0;
+	int pi, x0, y0, x1, y1;
+	struct art_pane *pn;
 
 	if (y >= art_wh - chrome_bot)
 		return;
-	if (x >= art_ww - SBW) {
-		int rows = art_rows();
-		int hit = bar_hit(y, art_wh, y0, lay.nlines, rows, top_line);
+
+	if (y < content_top() && ntabs > 0) {
+		int hit = tab_hit_test(x, y);
+		if (hit == TAB_HIT_PLUS) {
+			open_home_tab();
+			return;
+		}
+		if (hit == TAB_HIT_CLOSE && tab_hit_ti >= 0) {
+			close_tab_at(tab_hit_ti);
+			return;
+		}
+		if (hit >= 0) {
+			tab_drag = hit;
+			focus_pane = 0;
+			if (split_on && panes[1].tab == hit)
+				focus_pane = 1;
+			switch_tab(hit);
+		}
+		return;
+	}
+
+	if (split_on) {
+		int mid = split_x();
+		if (x >= mid && x < mid + DIV_W) {
+			div_drag = 1;
+			return;
+		}
+	}
+
+	pi = pane_at_xy(x, y);
+	focus_pane = pi;
+	pn = &panes[pi];
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+
+	if (is_home_tab(pn->tab)) {
+		on_click_home(pi, x, y, clicks);
+		return;
+	}
+
+	if (x >= x1 - SBW && x < x1) {
+		int rows = pane_rows(pi);
+		int hit = bar_hit(y, art_wh, y0,
+				  pn->loaded ? pn->lay.nlines : 1, rows,
+				  pn->loaded ? pn->top_line : 0);
 		if (hit == H_UP)
 			art_scroll_by(-prefs.scroll_lines);
 		else if (hit == H_DN)
@@ -1533,21 +2311,59 @@ static void on_click_art(int x, int y, int clicks)
 			art_scroll_page(1);
 		return;
 	}
+
+	if (!pn->loaded)
+		return;
 	{
-		uint32_t off = xy_to_offset(x, y);
-		int li = link_at_offset(off);
+		uint32_t off = xy_to_offset(pi, x, y);
+		int li = link_at_offset(pn, off);
 		char tbuf[WIKI_TITLE_MAX];
 
 		if (li < 0)
 			return;
 		if (prefs.link_click == LINK_CLICK_DOUBLE && clicks < 2)
 			return;
-		if (wiki_link_title(&art, li, tbuf, sizeof(tbuf)) < 0)
+		if (wiki_link_title(&pn->art, li, tbuf, sizeof(tbuf)) < 0)
 			return;
-		/* Popup before any index/IO work */
 		busy_show("Loading article: ", tbuf);
-		open_title(tbuf, 1);
+		/* Cmd or Option+click opens a new tab; plain click replaces. */
+		if (nug_mods() & (NUG_MOD_CMD | NUG_MOD_LOPTION | NUG_MOD_ROPTION))
+			open_title(tbuf, 0, 1);
+		else
+			open_title(tbuf, 1, 0);
 	}
+}
+
+static void on_drag_art(int x, int y)
+{
+	if (tab_drag >= 0 && ntabs > 1) {
+		int hit = tab_hit_test(x, y);
+		int to = (hit >= 0) ? hit : TAB_HIT_NONE;
+		if (to >= 0 && to != tab_drag) {
+			reorder_tab(tab_drag, to);
+			tab_drag = to;
+			draw_article();
+		}
+		return;
+	}
+	if (div_drag && split_on) {
+		int pct = (x * 100) / (art_ww > 0 ? art_ww : 1);
+		if (pct < 20)
+			pct = 20;
+		if (pct > 80)
+			pct = 80;
+		if (pct != div_pct) {
+			div_pct = pct;
+			rewrap_all();
+			draw_article();
+		}
+	}
+}
+
+static void on_up_art(void)
+{
+	tab_drag = -1;
+	div_drag = 0;
 }
 
 /* ---- menus ---- */
@@ -1575,18 +2391,19 @@ static void menu_open_corpus(void)
 		scat(msg, p);
 		set_status(msg);
 	}
-	draw_main();
+	draw_article();
 }
 
 static void bookmark_here(void)
 {
 	int r;
-	if (!art_loaded) {
+	struct art_pane *pn = fpane();
+	if (!pn->loaded || pn->tab < 0 || is_home_tab(pn->tab)) {
 		set_status("Open an article first");
-		draw_main();
+		draw_article();
 		return;
 	}
-	r = bm_add(&bms, art.title);
+	r = bm_add(&bms, tabs[pn->tab].title);
 	if (r == 0)
 		set_status("Bookmarked");
 	else if (r == -4)
@@ -1595,12 +2412,7 @@ static void bookmark_here(void)
 		set_status("Bookmarks full");
 	else
 		set_status("Couldn't save bookmark");
-	if (main_tab == TAB_BOOKMARKS)
-		draw_main();
-	else if (art_win >= 0)
-		draw_article();
-	else
-		draw_main();
+	draw_article();
 }
 
 static void setup_menus(void)
@@ -1614,8 +2426,10 @@ static void setup_menus(void)
 	nug_item(m_go, "Search Tab", M_SEARCH_TAB, 'S');
 	nug_item(m_go, "Bookmarks Tab", M_BM_TAB, 0);
 	nug_item(m_go, "-", 0, 0);
+	nug_item(m_go, "New Tab", M_NEW_TAB, 'T');
 	nug_item(m_go, "Random Article", M_RANDOM, 'R');
 	nug_item(m_go, "Back", M_BACK, 'B');
+	nug_item(m_go, "Close Tab", M_CLOSE_TAB, 'W');
 	nug_item(m_go, "Bookmark This Article", M_BOOKMARK, 'D');
 
 	m_view = nug_menu("View");
@@ -1624,6 +2438,9 @@ static void setup_menus(void)
 	nug_item(m_view, fonts[2].label, M_FONT2, 0);
 	nug_item(m_view, fonts[3].label, M_FONT3, 0);
 	nug_item(m_view, "-", 0, 0);
+	/* Split View works but is impractical on small screens; keep code, hide UI.
+	 * nug_item(m_view, "Split View", M_SPLIT, 0);
+	 */
 	nug_item(m_view, "Dark Mode", M_DARK, 0);
 
 	nug_about(
@@ -1636,17 +2453,20 @@ static void setup_menus(void)
 	nug_help("NugWiki",
 		"NugWiki Help\n"
 		"\n"
-		"Main window: Search and Bookmarks tabs.\n"
-		"Type a title, press Return to search,\n"
-		"Return again or double-click to open.\n"
+		"One window, tabs along the top (max 8).\n"
+		"A tab is Search/Bookmarks, or an article.\n"
+		"Type a title, Return to search, Return or\n"
+		"double-click to open (that tab becomes the\n"
+		"article).\n"
 		"\n"
-		"Articles open in a separate window.\n"
-		"Go > Random Article (R) opens a random page.\n"
-		"Links: single or double click (Settings).\n"
-		"Single-click mode shows a hand cursor.\n"
+		"+ / Cmd-T: new Search tab.\n"
+		"Cmd or Option+click a link: new tab.\n"
+		"Plain link click replaces the current tab.\n"
+		"Click x on a tab to close it.\n"
+		"Drag tabs to reorder.\n"
 		"\n"
-		"NugWiki > Settings: scroll, start tab,\n"
-		"link click, font, dark mode.\n"
+		"Settings: Save tabs on quit restores your\n"
+		"session next launch.\n"
 		"Corpus: /root/nugwiki"
 	);
 }
@@ -1658,14 +2478,20 @@ static void on_menu(int id)
 		menu_open_corpus();
 		break;
 	case M_SEARCH_TAB:
-		set_tab(TAB_SEARCH);
+		focus_nav(TAB_SEARCH);
 		break;
 	case M_BM_TAB:
-		set_tab(TAB_BOOKMARKS);
+		focus_nav(TAB_BOOKMARKS);
 		break;
 	case M_BACK:
-		if (art_win >= 0)
-			go_back();
+		go_back();
+		break;
+	case M_CLOSE_TAB:
+		if (fpane()->tab >= 0)
+			close_tab_at(fpane()->tab);
+		break;
+	case M_NEW_TAB:
+		open_home_tab();
 		break;
 	case M_RANDOM:
 		go_random();
@@ -1673,22 +2499,22 @@ static void on_menu(int id)
 	case M_BOOKMARK:
 		bookmark_here();
 		break;
+	case M_SPLIT:
+		toggle_split();
+		break;
 	case M_FONT0:
 	case M_FONT1:
 	case M_FONT2:
 	case M_FONT3:
 		prefs.font = id - M_FONT0;
 		prefs_save(&prefs);
-		if (art_loaded) {
-			rewrap_article();
-			draw_article();
-		}
+		rewrap_all();
+		draw_article();
 		break;
 	case M_DARK:
 		prefs.dark_mode = !prefs.dark_mode;
 		prefs_save(&prefs);
-		if (art_win >= 0)
-			draw_article();
+		draw_article();
 		break;
 	case M_SETTINGS:
 		settings_open();
@@ -1707,30 +2533,29 @@ int main(void)
 	prefs_load(&prefs);
 	bm_load(&bms);
 	wiki_pack_init(&pack);
-	wiki_article_init(&art);
-	layout_init(&lay);
+	wiki_article_init(&panes[0].art);
+	wiki_article_init(&panes[1].art);
+	layout_init(&panes[0].lay);
+	layout_init(&panes[1].lay);
+	panes[0].tab = panes[1].tab = -1;
 	query[0] = '\0';
 	main_tab = prefs.start_tab;
 
 	setup_menus();
 	chrome_bot = nug_font_h(NUG_MONO) + 2;
-	main_win = nug_window(main_ww, main_wh, NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS, "NugWiki");
-	if (main_win < 0)
-		return 1;
-	nug_min_size(main_win, 300, 160);
 
 	try_open_default_corpus();
-	if (pack_open) {
-		if (main_tab == TAB_BOOKMARKS)
-			set_status("Bookmarks");
-		else
-			set_status("Type a title, then Return");
+	if (pack_open && restore_session() == 0) {
+		/* session restored */
+	} else {
+		open_home_tab();
+		if (prefs.start_tab == TAB_BOOKMARKS)
+			main_tab = TAB_BOOKMARKS;
+		draw_article();
 	}
-	draw_main();
 
 	while (nug_event(&e, -1) >= 0) {
 		if (e.type == NUG_MENU) {
-			/* NUG_MQUIT, or legacy app-menu Quit id 0xfe. */
 			if (e.x == NUG_MQUIT || e.x == 0xfe)
 				goto done;
 			on_menu(e.x);
@@ -1738,64 +2563,45 @@ int main(void)
 		}
 		if (settings_event(&e))
 			continue;
-		if (e.win == art_win && art_win >= 0) {
-			switch (e.type) {
-			case NUG_CLOSED:
-				art_win = -1;
-				close_article();
-				break;
-			case NUG_SIZE:
-				art_ww = e.x;
-				art_wh = e.y;
-				rewrap_article();
-				draw_article();
-				break;
-			case NUG_EXPOSE:
-				draw_article();
-				break;
-			case NUG_KEY:
-				handle_key_art(e.key, e.n);
-				break;
-			case NUG_DOWN:
-				on_click_art(e.x, e.y, e.clicks);
-				break;
-			default:
-				break;
-			}
-			continue;
-		}
-		if (e.win != main_win && e.type != NUG_CLOSED)
+		if (art_win < 0 || e.win != art_win)
 			continue;
 		switch (e.type) {
 		case NUG_CLOSED:
+			art_win = -1;
 			goto done;
 		case NUG_SIZE:
-			main_ww = e.x;
-			main_wh = e.y;
-			draw_main();
+			art_ww = e.x;
+			art_wh = e.y;
+			rewrap_all();
+			draw_article();
 			break;
 		case NUG_EXPOSE:
-			draw_main();
+			draw_article();
 			break;
 		case NUG_KEY:
-			handle_key_main(e.key, e.n);
+			handle_key_art(e.key, e.n);
 			break;
 		case NUG_DOWN:
-			on_click_main(e.x, e.y, e.clicks);
+			on_click_art(e.x, e.y, e.clicks);
+			break;
+		case NUG_DRAG:
+			on_drag_art(e.x, e.y);
+			break;
+		case NUG_UP:
+			on_up_art();
 			break;
 		default:
 			break;
 		}
 	}
 done:
+	maybe_save_session();
 	busy_end();
 	settings_close();
 	if (art_win >= 0)
 		nug_close(art_win);
-	if (main_win >= 0)
-		nug_close(main_win);
-	wiki_article_free(&art);
-	layout_free(&lay);
+	unload_pane(0);
+	unload_pane(1);
 	wiki_pack_close(&pack);
 	free(page_bm);
 	return 0;

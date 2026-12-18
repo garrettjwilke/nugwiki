@@ -20,26 +20,41 @@ is read-only at runtime so Home stays small for routine SD updates.
 
 ## 1. Prepare corpus → `data/`
 
-All packing and HD20 installs read from **`nugwiki/data/`** (gitignored).
+All packing and HD20 installs write to **`nugwiki/data/`** (gitignored).
+Keep raw dumps under **`nugwiki/dumps/`** (also gitignored) — never leave a
+dump inside `data/`; packing replaces that tree.
+
 `scripts/setup-data.sh` accepts either a raw dump or an already-packed corpus:
 
 ```sh
 # Pack the default dump (../simplewiki-latest-pages-articles.xml.bz2) → data/
 ./scripts/setup-data.sh
 
-# Or pack an explicit dump
+# Or pack an explicit dump (Simple English)
 ./scripts/setup-data.sh ../simplewiki-latest-pages-articles.xml.bz2
+
+# Full English Wikipedia (multi-hour; multi‑GB corpus)
+./scripts/setup-data.sh dumps/enwiki-20261001-pages-articles-multistream.xml.bz2
 
 # Or copy an already-converted corpus directory into data/
 ./scripts/setup-data.sh /tmp/nugwiki_simple
 
 # Same via make
 make pack-data
-make pack-data SRC=../simplewiki-latest-pages-articles.xml.bz2
+make pack-data SRC=dumps/enwiki-20261001-pages-articles-multistream.xml.bz2
 ```
 
-Default shard size is 2 MiB (FAT/BlueSCSI seek speed). macfat also builds a
-fast-seek cluster map for large files.
+Default shard size is 2 MiB (FAT/BlueSCSI seek speed), stored as nested
+`a/DDD/NN` (100 files per directory). macfat also builds a fast-seek cluster
+map for large files.
+
+### Dump download links
+
+| Corpus | Index | File |
+|--------|-------|------|
+| Simple English | [simplewiki/latest](https://dumps.wikimedia.org/simplewiki/latest/) | [simplewiki-latest-pages-articles.xml.bz2](https://dumps.wikimedia.org/simplewiki/latest/simplewiki-latest-pages-articles.xml.bz2) |
+| English Wikipedia | [enwiki/latest](https://dumps.wikimedia.org/enwiki/latest/) | [enwiki-latest-pages-articles.xml.bz2](https://dumps.wikimedia.org/enwiki/latest/enwiki-latest-pages-articles.xml.bz2) (~24–26 GB) |
+| English (multistream) | same | [enwiki-latest-pages-articles-multistream.xml.bz2](https://dumps.wikimedia.org/enwiki/latest/enwiki-latest-pages-articles-multistream.xml.bz2) (same content; also fine for `pack.py`) |
 
 Tiny fixture (host tests only — not written to `data/`):
 
@@ -68,7 +83,9 @@ make pack-fixture-hda
 ```
 
 `HD20` defaults to `../HD20_nugwiki.hda`. Override with `make pack-hda HD20=/path/to.img`.
-The image is replaced in place (no `.bak`; re-run `make pack-hda` to rebuild).
+The image is **recreated and autosized** to fit the corpus (FAT slack + headroom
+for many small shard files). No manual size flag. Re-run `make pack-hda` to
+rebuild. Host needs free disk space ≈ image size while `dd` runs.
 
 ### Shrink Home after migrating off HD10
 
@@ -80,24 +97,31 @@ make shrink-home   # strip nugwiki/Wiki, recreate HD10 at 100 MiB (*.bak kept)
 
 ## 3. Controls
 
-Main window (stays open): **Search** and **Bookmarks** tabs. Articles open in a separate window; closing the article returns to main.
+One window with a tab strip (up to 8). A tab is either **Search/Bookmarks** or
+an article. Closing the last tab opens a fresh Search tab; closing the window
+quits (and can save the session).
 
 | Input | Action |
 |---|---|
 | Type in Search | Edit query only (no search yet) |
-| Return | Search; Return again opens selected |
+| Return | Search; Return again opens selected (that tab becomes the article) |
 | Up / Down | Move selection |
 | Double-click | Open article (with “Loading article…” popup) |
-| Bookmarks tab + Delete | Remove selected bookmark |
+| Bookmarks + Delete | Remove selected bookmark |
 | Cmd-D | Bookmark current article |
-| NugWiki > Settings… | Scroll lines + start tab (Search/Bookmarks) |
+| NugWiki > Settings… | Scroll, start tab, session, link click, font, dark |
+| Click tab | Switch tab |
+| Click tab **x** | Close that tab (last tab → new Search) |
+| Tab strip **+** / Go → New Tab / Cmd-T | New Search/Bookmarks tab |
+| Drag tab | Reorder |
 | Click scrollbar arrows | Scroll by settings amount |
 | Space / `j` | Page down |
-| Click underlined link | Follow link |
-| `b` / Cmd-B | Back (or close article) |
-| Close article window | Return to main (app keeps running) |
+| Click underlined link | Follow link (replaces focused tab) |
+| Cmd or Option+click link | Open link in a new tab |
+| `b` / Cmd-B | Back (or close tab) |
 
-Prefs/bookmarks live under `/root/.config/nugwiki/`.
+Prefs/bookmarks/session live under `/root/.config/nugwiki/`. Optional
+**Save tabs on quit** restores the same tabs on next launch.
 
 Title lookup uses external binary search on `titles.idx` (~20 seeks for
 Simple English’s ~380k entries). A separate prefix index is unnecessary at

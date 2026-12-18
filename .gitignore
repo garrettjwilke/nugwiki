@@ -1,5 +1,9 @@
 NugWiki
 NugWiki.gdb
 *.o
-# Packed corpus (multi-hundred MB); produce with scripts/setup-data.sh
+# Packed corpus (multi‑GB); produce with scripts/setup-data.sh
 /data/
+# Raw Wikimedia dumps (keep out of data/)
+/dumps/
+.DS_Store
+*__pycache*

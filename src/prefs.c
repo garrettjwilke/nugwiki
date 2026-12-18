@@ -1,13 +1,19 @@
 #include "prefs.h"
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CFG_ROOT  "/root/.config"
-#define CFG_DIR   "/root/.config/nugwiki"
-#define CFG_PREFS "/root/.config/nugwiki/prefs"
+#include "nugapp.h"
+
+#define CFG_ROOT   "/root/.config"
+#define CFG_DIR    "/root/.config/nugwiki"
+#define CFG_PREFS  "/root/.config/nugwiki/prefs"
+#define CFG_TMP    "/root/.config/nugwiki/prefs.tmp"
+#define PREFS_TMP  "/tmp/.nugwiki-prefs"
+#define PREFS_HFS  "@0:NugPrefs:nugwiki Prefs"
 
 int prefs_home_ok(void)
 {
@@ -32,6 +38,7 @@ void prefs_init(struct nugwiki_prefs *p)
 	p->font = 1;
 	p->dark_mode = 0;
 	p->link_click = LINK_CLICK_SINGLE;
+	p->save_tabs = 0;
 }
 
 static void clamp(struct nugwiki_prefs *p)
@@ -47,6 +54,7 @@ static void clamp(struct nugwiki_prefs *p)
 	p->dark_mode = p->dark_mode ? 1 : 0;
 	if (p->link_click != LINK_CLICK_DOUBLE)
 		p->link_click = LINK_CLICK_SINGLE;
+	p->save_tabs = p->save_tabs ? 1 : 0;
 }
 
 static int parse_int(const char *s)
@@ -63,28 +71,18 @@ static int parse_int(const char *s)
 	return neg ? -v : v;
 }
 
-void prefs_load(struct nugwiki_prefs *p)
+static void parse_buf(struct nugwiki_prefs *p, char *buf)
 {
-	char buf[512], *line, *e;
-	int fd, n;
+	char *line, *e, *next;
 
-	prefs_init(p);
-	if (!prefs_home_ok())
-		return;
-	fd = open(CFG_PREFS, O_RDONLY);
-	if (fd < 0)
-		return;
-	n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n < 0)
-		n = 0;
-	buf[n] = '\0';
-	for (line = buf; *line; line = (*e ? e + 1 : e)) {
+	for (line = buf; *line; line = next) {
 		e = strchr(line, '\n');
-		if (e)
+		if (e) {
 			*e = '\0';
-		else
-			e = line + strlen(line);
+			next = e + 1;
+		} else {
+			next = line + strlen(line);
+		}
 		if (strncmp(line, "scroll_lines=", 13) == 0)
 			p->scroll_lines = parse_int(line + 13);
 		else if (strncmp(line, "start_tab=", 10) == 0)
@@ -95,6 +93,8 @@ void prefs_load(struct nugwiki_prefs *p)
 			p->dark_mode = parse_int(line + 10);
 		else if (strncmp(line, "link_click=", 11) == 0)
 			p->link_click = parse_int(line + 11);
+		else if (strncmp(line, "save_tabs=", 10) == 0)
+			p->save_tabs = parse_int(line + 10);
 	}
 	clamp(p);
 }
@@ -132,28 +132,140 @@ static char *append_kv(char *dst, char *end, const char *key, int val)
 	return dst;
 }
 
-int prefs_save(const struct nugwiki_prefs *p)
+static int format_prefs(const struct nugwiki_prefs *p, char *buf, int bufsz)
 {
-	char buf[256];
 	char *w;
-	int fd, n, ok;
 	struct nugwiki_prefs c = *p;
 
-	if (!prefs_home_ok())
-		return -1;
-	prefs_cfg_dir();
 	clamp(&c);
 	w = buf;
-	w = append_kv(w, buf + sizeof(buf), "scroll_lines=", c.scroll_lines);
-	w = append_kv(w, buf + sizeof(buf), "start_tab=", c.start_tab);
-	w = append_kv(w, buf + sizeof(buf), "font=", c.font);
-	w = append_kv(w, buf + sizeof(buf), "dark_mode=", c.dark_mode);
-	w = append_kv(w, buf + sizeof(buf), "link_click=", c.link_click);
-	n = (int)(w - buf);
-	fd = open(CFG_PREFS, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	w = append_kv(w, buf + bufsz, "scroll_lines=", c.scroll_lines);
+	w = append_kv(w, buf + bufsz, "start_tab=", c.start_tab);
+	w = append_kv(w, buf + bufsz, "font=", c.font);
+	w = append_kv(w, buf + bufsz, "dark_mode=", c.dark_mode);
+	w = append_kv(w, buf + bufsz, "link_click=", c.link_click);
+	w = append_kv(w, buf + bufsz, "save_tabs=", c.save_tabs);
+	return (int)(w - buf);
+}
+
+static int write_all(int fd, const char *buf, int n)
+{
+	int off = 0, w;
+
+	while (off < n) {
+		w = (int)write(fd, buf + off, (size_t)(n - off));
+		if (w <= 0)
+			return -1;
+		off += w;
+	}
+	return 0;
+}
+
+/* Write prefs. durable=1 does fsync (Settings / quit only — never on a hot path). */
+static int save_linux(const char *buf, int n, int durable)
+{
+	int fd;
+
+	prefs_cfg_dir();
+	fd = open(CFG_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0)
 		return -1;
-	ok = write(fd, buf, (size_t)n) == n;
+	if (write_all(fd, buf, n) < 0) {
+		close(fd);
+		unlink(CFG_TMP);
+		return -1;
+	}
+	if (durable)
+		fsync(fd);
 	close(fd);
-	return ok ? 0 : -1;
+	if (rename(CFG_TMP, CFG_PREFS) < 0) {
+		unlink(CFG_TMP);
+		return -1;
+	}
+	return 0;
+}
+
+static int save_hfs(const char *buf, int n)
+{
+	int fd;
+
+	fd = open(PREFS_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return -1;
+	if (write_all(fd, buf, n) < 0) {
+		close(fd);
+		unlink(PREFS_TMP);
+		return -1;
+	}
+	close(fd);
+	nug_disk("k\t@0:NugPrefs", NULL, NULL);
+	nug_disk("x\t" PREFS_HFS, NULL, NULL);
+	if (nug_disk("c\t" PREFS_TMP "\t" PREFS_HFS, NULL, NULL) < 0) {
+		unlink(PREFS_TMP);
+		return -1;
+	}
+	nug_disk("f\t@0", NULL, NULL);
+	unlink(PREFS_TMP);
+	return 0;
+}
+
+static void load_hfs(struct nugwiki_prefs *p)
+{
+	char buf[512];
+	int fd, n = 0;
+
+	unlink(PREFS_TMP);
+	if (nug_disk("c\t" PREFS_HFS "\t" PREFS_TMP, NULL, NULL) < 0)
+		return;
+	fd = open(PREFS_TMP, O_RDONLY);
+	if (fd >= 0) {
+		n = (int)read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+	}
+	unlink(PREFS_TMP);
+	if (n < 0)
+		n = 0;
+	buf[n] = '\0';
+	if (n > 0)
+		parse_buf(p, buf);
+}
+
+void prefs_load(struct nugwiki_prefs *p)
+{
+	char buf[512];
+	int fd, n;
+
+	prefs_init(p);
+	if (prefs_home_ok()) {
+		fd = open(CFG_PREFS, O_RDONLY);
+		if (fd >= 0) {
+			n = (int)read(fd, buf, sizeof(buf) - 1);
+			close(fd);
+			if (n < 0)
+				n = 0;
+			buf[n] = '\0';
+			parse_buf(p, buf);
+			return;
+		}
+		/* First run on Home: migrate from apps-disk NugPrefs. */
+		load_hfs(p);
+		if (p->save_tabs || p->scroll_lines != SCROLL_LINES_DEF ||
+		    p->font != 1 || p->dark_mode ||
+		    p->start_tab != START_TAB_SEARCH ||
+		    p->link_click != LINK_CLICK_SINGLE)
+			prefs_save(p);
+		return;
+	}
+	load_hfs(p);
+}
+
+int prefs_save(const struct nugwiki_prefs *p)
+{
+	char buf[320];
+	int n;
+
+	n = format_prefs(p, buf, (int)sizeof(buf));
+	if (prefs_home_ok())
+		return save_linux(buf, n, 1);
+	return save_hfs(buf, n);
 }

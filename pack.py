@@ -14,6 +14,7 @@ import html
 import io
 import os
 import re
+import shutil
 import struct
 import sys
 import unicodedata
@@ -300,6 +301,13 @@ class Entry:
     length: int
 
 
+def shard_relpath(i: int) -> str:
+    """FAT32-friendly nested path: a/DDD/NN (100 files per directory)."""
+    if i < 0 or i > 0xFFFF:
+        raise ValueError(f"shard index out of u16 range: {i}")
+    return os.path.join("a", f"{i // 100:03d}", f"{i % 100:02d}")
+
+
 class ShardWriter:
     def __init__(self, outdir: str, max_shard_bytes: int):
         self.outdir = outdir
@@ -310,12 +318,16 @@ class ShardWriter:
         self._open_shard()
 
     def _path(self, i: int) -> str:
-        return os.path.join(self.outdir, f"articles.{i:04d}")
+        return os.path.join(self.outdir, shard_relpath(i))
 
     def _open_shard(self) -> None:
         if self.fp:
             self.fp.close()
-        self.fp = open(self._path(self.shard_i), "wb")
+        if self.shard_i > 0xFFFF:
+            raise SystemExit(f"too many shards (u16 max): {self.shard_i}")
+        path = self._path(self.shard_i)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.fp = open(path, "wb")
         self.pos = 0
 
     def write(self, data: bytes) -> Tuple[int, int]:
@@ -356,10 +368,13 @@ def pack_dump(
     to_hda: Optional[str] = None,
 ) -> None:
     os.makedirs(outdir, exist_ok=True)
-    # Drop stale shard files from a previous pack (e.g. old 3-digit names).
+    # Drop stale shards: flat articles.* (legacy) and nested a/ tree.
     for name in os.listdir(outdir):
         if name.startswith("articles."):
             os.remove(os.path.join(outdir, name))
+    a_tree = os.path.join(outdir, "a")
+    if os.path.isdir(a_tree):
+        shutil.rmtree(a_tree)
     shards = ShardWriter(outdir, shard_mb * 1024 * 1024)
     entries: List[Entry] = []
     n_art = 0
@@ -441,6 +456,41 @@ def pack_dump(
         install_to_hda(outdir, to_hda)
 
 
+def _kept_entries(entries: List[Entry]) -> List[Entry]:
+    """Drop dangling / cyclic redirects; keep articles and resolvable redirects.
+
+    A redirect is kept only if following redirect_to keys reaches a real article
+    within the corpus (chains allowed). Indices must be assigned only after this
+    list is final — earlier packers rebuilt the map once then dropped more rows,
+    leaving redirect offsets pointing at the wrong nearby titles.
+    """
+    by_key = {title_key(e.title): e for e in entries}
+    article_keys = {title_key(e.title) for e in entries if not e.is_redirect}
+
+    def resolves_to_article(start_key: str) -> bool:
+        seen = set()
+        k = start_key
+        for _ in range(8):
+            if k in article_keys:
+                return True
+            if k in seen:
+                return False
+            seen.add(k)
+            e = by_key.get(k)
+            if e is None or not e.is_redirect:
+                return False
+            k = title_key(e.redirect_to)
+        return False
+
+    kept: List[Entry] = []
+    for e in entries:
+        if not e.is_redirect:
+            kept.append(e)
+        elif resolves_to_article(title_key(e.redirect_to)):
+            kept.append(e)
+    return kept
+
+
 def write_index(
     outdir: str,
     entries: List[Entry],
@@ -449,38 +499,14 @@ def write_index(
     n_art: int,
 ) -> int:
     """Write titles.dat / titles.idx / wiki.meta. Returns index entry count."""
-    # Drop dangling redirects first (target missing), then assign indices.
-    prelim = [e for e in entries if (not e.is_redirect) or True]
-    key_to_index = {title_key(e.title): i for i, e in enumerate(prelim)}
-
-    resolved: List[Tuple[Entry, int]] = []
-    for e in prelim:
-        if e.is_redirect:
-            tgt = key_to_index.get(title_key(e.redirect_to))
-            if tgt is None:
-                continue
-            resolved.append((e, tgt))
-        else:
-            resolved.append((e, -1))
-
-    # Targets may have shifted if we dropped dangling redirects that appeared
-    # before their targets — rebuild map from resolved list.
-    key_to_index = {title_key(e.title): i for i, (e, _) in enumerate(resolved)}
-    final: List[Tuple[Entry, int]] = []
-    for e, _ in resolved:
-        if e.is_redirect:
-            tgt = key_to_index.get(title_key(e.redirect_to))
-            if tgt is None:
-                continue
-            final.append((e, tgt))
-        else:
-            final.append((e, -1))
+    final_entries = _kept_entries(entries)
+    key_to_index = {title_key(e.title): i for i, e in enumerate(final_entries)}
 
     titles_size = 0
     with open(os.path.join(outdir, "titles.dat"), "wb") as tfp, open(
         os.path.join(outdir, "titles.idx"), "wb"
     ) as ifp:
-        for e, tgt in final:
+        for e in final_entries:
             title_b = to_ascii(e.title.replace("_", " ")).encode("ascii", "ignore")
             if len(title_b) > 180:
                 title_b = title_b[:180]
@@ -488,6 +514,7 @@ def write_index(
             tfp.write(title_b)
             titles_size += len(title_b)
             if e.is_redirect:
+                tgt = key_to_index[title_key(e.redirect_to)]
                 flags, shard, offset, length = FLAG_REDIRECT, SHARD_NONE, tgt, 0
             else:
                 flags, shard, offset, length = 0, e.shard, e.offset, e.length
@@ -499,7 +526,7 @@ def write_index(
             ifp.write(wr_u32(offset))
             ifp.write(wr_u32(length))
 
-    n_entries = len(final)
+    n_entries = len(final_entries)
     meta = bytearray(META_SIZE)
     meta[0:4] = MAGIC
     meta[4:6] = wr_u16(VERSION)
@@ -515,6 +542,93 @@ def write_index(
     return n_entries
 
 
+def _rd_u16(buf: bytes, off: int) -> int:
+    return struct.unpack_from("<H", buf, off)[0]
+
+
+def _rd_u32(buf: bytes, off: int) -> int:
+    return struct.unpack_from("<I", buf, off)[0]
+
+
+def repair_index(dump_path: str, outdir: str, stats: bool = False) -> None:
+    """Rebuild titles.idx redirect targets without rewriting article shards.
+
+    Use after fixing write_index logic on an already-packed corpus: article
+    payloads stay put; only the title index is rewritten from dump redirects.
+    """
+    meta_path = os.path.join(outdir, "wiki.meta")
+    with open(meta_path, "rb") as mfp:
+        meta = mfp.read(META_SIZE)
+    if meta[:4] != MAGIC:
+        raise SystemExit(f"bad magic in {meta_path}")
+    n_entries = _rd_u32(meta, 8)
+    n_art = _rd_u32(meta, 12)
+    n_shards = _rd_u16(meta, 16)
+    max_article = _rd_u32(meta, 20)
+
+    with open(os.path.join(outdir, "titles.dat"), "rb") as tfp:
+        titles_dat = tfp.read()
+    with open(os.path.join(outdir, "titles.idx"), "rb") as ifp:
+        idx_dat = ifp.read()
+
+    entries: List[Entry] = []
+    redir_keys = set()
+    for i in range(n_entries):
+        o = i * IDX_SIZE
+        toff = _rd_u32(idx_dat, o)
+        tlen = _rd_u16(idx_dat, o + 4)
+        flags = _rd_u16(idx_dat, o + 6)
+        shard = _rd_u16(idx_dat, o + 8)
+        offset = _rd_u32(idx_dat, o + 12)
+        length = _rd_u32(idx_dat, o + 16)
+        title = titles_dat[toff : toff + tlen].decode("ascii", "replace")
+        is_redir = bool(flags & FLAG_REDIRECT)
+        if is_redir:
+            entries.append(Entry(title, True, "", SHARD_NONE, 0, 0))
+            redir_keys.add(title_key(title))
+        else:
+            entries.append(Entry(title, False, "", shard, offset, length))
+
+    if stats:
+        print(
+            f"Repairing index in {outdir}: {n_entries} entries, "
+            f"{len(redir_keys)} redirects (scan dump for targets)…",
+            file=sys.stderr,
+        )
+
+    targets: dict = {}
+    with open_dump(dump_path) as fp:
+        for title, ns, wikitext in iter_pages(fp):
+            if ns != 0:
+                continue
+            k = title_key(title)
+            if k not in redir_keys or k in targets:
+                continue
+            redir, _ = wikitext_to_payload(wikitext, max_article)
+            if redir is not None:
+                targets[k] = redir
+            if stats and len(targets) and len(targets) % 20000 == 0:
+                print(f"  … {len(targets)} redirect targets", file=sys.stderr)
+
+    filled = 0
+    for i, e in enumerate(entries):
+        if not e.is_redirect:
+            continue
+        tgt = targets.get(title_key(e.title))
+        if tgt is None:
+            continue
+        entries[i] = Entry(e.title, True, tgt, SHARD_NONE, 0, 0)
+        filled += 1
+
+    n_kept = write_index(outdir, entries, max_article, n_shards, n_art)
+    if stats:
+        print(
+            f"Repaired index: filled {filled}/{len(redir_keys)} redirect targets, "
+            f"{n_kept} index entries (was {n_entries})",
+            file=sys.stderr,
+        )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Pack Wikimedia XML dump into NugWiki corpus")
     ap.add_argument("dump", help="pages-articles.xml or .xml.bz2")
@@ -523,6 +637,11 @@ def main() -> int:
     ap.add_argument("--shard-mb", type=int, default=DEFAULT_SHARD_MB)
     ap.add_argument("--max-articles", type=int, default=None, help="limit pages (testing)")
     ap.add_argument("--stats", action="store_true")
+    ap.add_argument(
+        "--repair-index",
+        action="store_true",
+        help="rebuild titles.idx redirect targets from dump without rewriting shards",
+    )
     ap.add_argument(
         "--to-hda",
         metavar="IMAGE",
@@ -548,6 +667,11 @@ def main() -> int:
     outdir = args.outdir
     if outdir in (".", "data"):
         outdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+    if args.repair_index:
+        repair_index(args.dump, outdir, stats=args.stats)
+        if to_hda:
+            install_to_hda(outdir, to_hda)
+        return 0
     pack_dump(
         args.dump,
         outdir,

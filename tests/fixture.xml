@@ -50,4 +50,29 @@ A longer paragraph about beta particles and the Greek alphabet used in science.
       <text xml:space="preserve">Delta is [[Beta|linked to beta]] and mentions [[Missing Page]].</text>
     </revision>
   </page>
+  <!-- Dangling redirect chain before a good redirect: must not shift Alpha's index. -->
+  <page>
+    <title>Aardvark</title>
+    <ns>0</ns>
+    <id>6</id>
+    <revision>
+      <text xml:space="preserve">#REDIRECT [[Banana]]</text>
+    </revision>
+  </page>
+  <page>
+    <title>Banana</title>
+    <ns>0</ns>
+    <id>7</id>
+    <revision>
+      <text xml:space="preserve">#REDIRECT [[NoSuchPage]]</text>
+    </revision>
+  </page>
+  <page>
+    <title>Eta</title>
+    <ns>0</ns>
+    <id>8</id>
+    <revision>
+      <text xml:space="preserve">#REDIRECT [[Alpha]]</text>
+    </revision>
+  </page>
 </mediawiki>

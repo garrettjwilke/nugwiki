@@ -4,12 +4,17 @@ Little-endian throughout. Corpus directory at runtime is `/root/nugwiki/`
 (BlueSCSI `HD20_nugwiki.hda` mounted RO on scsi2; files live at the image
 root). Prefs stay on Home (`HD10` → `/root/.config/nugwiki/`).
 
-| File | Role |
-|------|------|
+| File / path | Role |
+|-------------|------|
 | `wiki.meta` | 64-byte header |
 | `titles.dat` | concatenated title bytes (no NULs) |
 | `titles.idx` | sorted fixed records, one per title (incl. redirects) |
-| `articles.NNN` | article payloads, `NNN` = `000`…; keep shards small (~2 MiB default) so FAT seeks stay fast (still &lt; 4 GiB) |
+| `a/DDD/NN` | article payloads (preferred); `DDD` = shard/100, `NN` = shard%100 |
+| `articles.NNNN` | legacy flat shards (still readable by the app) |
+
+Keep shards small (~2 MiB default) so FAT/BlueSCSI seeks stay fast. Nested
+`a/DDD/NN` keeps ≤100 files per directory (FAT32-friendly; supports the full
+`u16` shard range). Flat `articles.NNNN` is limited to 10 000 shards.
 
 ## `wiki.meta` (64 bytes)
 
@@ -37,7 +42,7 @@ Sorted by **title key**: ASCII lowercased; `_` treated as space; MediaWiki first
 | 6 | u16 | `flags` — bit0 = `REDIRECT` |
 | 8 | u16 | `shard` — or `0xFFFF` if redirect |
 | 10 | u16 | reserved `0` |
-| 12 | u32 | `offset` — byte offset in `articles.NNN`, **or** target entry index if redirect |
+| 12 | u32 | `offset` — byte offset in the shard file, **or** target entry index if redirect |
 | 16 | u32 | `length` — article bytes; `0` if redirect |
 
 External binary search over this file; never load the whole index.
