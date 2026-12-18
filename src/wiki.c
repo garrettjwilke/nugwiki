@@ -58,12 +58,12 @@ void wiki_pack_init(struct wiki_pack *p)
 	memset(p, 0, sizeof(*p));
 	p->fd_idx = -1;
 	p->fd_titles = -1;
+	p->fd_shard = -1;
+	p->shard_open = -1;
 }
 
 void wiki_pack_close(struct wiki_pack *p)
 {
-	int i;
-
 	if (p->fd_idx >= 0) {
 		close(p->fd_idx);
 		p->fd_idx = -1;
@@ -72,14 +72,11 @@ void wiki_pack_close(struct wiki_pack *p)
 		close(p->fd_titles);
 		p->fd_titles = -1;
 	}
-	if (p->fd_shards) {
-		for (i = 0; i < (int)p->meta.n_shards; i++) {
-			if (p->fd_shards[i] >= 0)
-				close(p->fd_shards[i]);
-		}
-		free(p->fd_shards);
-		p->fd_shards = NULL;
+	if (p->fd_shard >= 0) {
+		close(p->fd_shard);
+		p->fd_shard = -1;
 	}
+	p->shard_open = -1;
 	memset(&p->meta, 0, sizeof(p->meta));
 }
 
@@ -143,37 +140,52 @@ int wiki_pack_open(struct wiki_pack *p, const char *dir)
 		wiki_pack_close(p);
 		return -1;
 	}
-
-	p->fd_shards = (int *)malloc(sizeof(int) * (size_t)p->meta.n_shards);
-	if (!p->fd_shards) {
-		wiki_pack_close(p);
-		return -1;
-	}
-	for (i = 0; i < (int)p->meta.n_shards; i++)
-		p->fd_shards[i] = -1;
-
-	for (i = 0; i < (int)p->meta.n_shards; i++) {
-		char name[16];
-		name[0] = 'a';
-		name[1] = 'r';
-		name[2] = 't';
-		name[3] = 'i';
-		name[4] = 'c';
-		name[5] = 'l';
-		name[6] = 'e';
-		name[7] = 's';
-		name[8] = '.';
-		name[9] = (char)('0' + (i / 100) % 10);
-		name[10] = (char)('0' + (i / 10) % 10);
-		name[11] = (char)('0' + i % 10);
-		name[12] = '\0';
-		p->fd_shards[i] = open_ro(dir, name);
-		if (p->fd_shards[i] < 0) {
-			wiki_pack_close(p);
-			return -1;
-		}
-	}
+	/* Article shards open on demand (one fd) — hundreds of shards must not
+	 * all be held open on a 4 MB no-MMU system. */
+	(void)i;
 	return 0;
+}
+
+static int shard_fd(struct wiki_pack *p, int shard)
+{
+	char name[16];
+
+	if (shard < 0 || shard >= (int)p->meta.n_shards)
+		return -1;
+	if (p->shard_open == shard && p->fd_shard >= 0)
+		return p->fd_shard;
+	if (p->fd_shard >= 0) {
+		close(p->fd_shard);
+		p->fd_shard = -1;
+		p->shard_open = -1;
+	}
+	/* articles.NNNN (4-digit); fall back to articles.NNN for older packs */
+	name[0] = 'a';
+	name[1] = 'r';
+	name[2] = 't';
+	name[3] = 'i';
+	name[4] = 'c';
+	name[5] = 'l';
+	name[6] = 'e';
+	name[7] = 's';
+	name[8] = '.';
+	name[9] = (char)('0' + (shard / 1000) % 10);
+	name[10] = (char)('0' + (shard / 100) % 10);
+	name[11] = (char)('0' + (shard / 10) % 10);
+	name[12] = (char)('0' + shard % 10);
+	name[13] = '\0';
+	p->fd_shard = open_ro(p->dir, name);
+	if (p->fd_shard < 0 && shard < 1000) {
+		name[9] = (char)('0' + (shard / 100) % 10);
+		name[10] = (char)('0' + (shard / 10) % 10);
+		name[11] = (char)('0' + shard % 10);
+		name[12] = '\0';
+		p->fd_shard = open_ro(p->dir, name);
+	}
+	if (p->fd_shard < 0)
+		return -1;
+	p->shard_open = shard;
+	return p->fd_shard;
 }
 
 int wiki_read_entry(struct wiki_pack *p, int index, struct wiki_idx *out)
@@ -337,7 +349,6 @@ static int art_ensure(struct wiki_article *a, uint32_t need)
 	ns = (unsigned char *)realloc(a->style, need);
 	if (!nt || !ns) {
 		free(nt);
-		/* style may have grown; keep old pointers consistent */
 		if (ns && ns != a->style)
 			a->style = ns;
 		if (nt)
@@ -350,29 +361,31 @@ static int art_ensure(struct wiki_article *a, uint32_t need)
 	return 0;
 }
 
-static int art_putc(struct wiki_article *a, char c, unsigned char sty)
+static int art_append(struct wiki_article *a, const char *src, uint32_t n, unsigned char sty)
 {
-	if (art_ensure(a, a->len + 1) != 0)
+	uint32_t i;
+	if (n == 0)
+		return 0;
+	if (art_ensure(a, a->len + n) != 0)
 		return -1;
-	a->text[a->len] = c;
-	a->style[a->len] = sty;
-	a->len++;
+	memcpy(a->text + a->len, src, n);
+	for (i = 0; i < n; i++)
+		a->style[a->len + i] = sty;
+	a->len += n;
 	return 0;
 }
 
-static int add_link(struct wiki_article *a, uint32_t start, uint32_t end, const char *title)
+static int add_link(struct wiki_article *a, uint32_t start, uint32_t end,
+		    const char *title, uint16_t tlen)
 {
 	struct wiki_link *nl;
-	uint16_t tlen = 0;
 	uint32_t need;
 
 	if (a->nlinks >= WIKI_MAX_LINKS)
 		return 0;
-	while (title[tlen] && tlen < WIKI_TITLE_MAX - 1)
-		tlen++;
 	need = a->link_titles_len + tlen;
 	if (need > a->link_titles_cap) {
-		uint32_t ncap = a->link_titles_cap ? a->link_titles_cap * 2 : 512;
+		uint32_t ncap = a->link_titles_cap ? a->link_titles_cap * 2 : 1024;
 		char *nt;
 		while (ncap < need)
 			ncap *= 2;
@@ -382,10 +395,13 @@ static int add_link(struct wiki_article *a, uint32_t start, uint32_t end, const 
 		a->link_titles = nt;
 		a->link_titles_cap = ncap;
 	}
-	nl = (struct wiki_link *)realloc(a->links, sizeof(struct wiki_link) * (size_t)(a->nlinks + 1));
-	if (!nl)
-		return -1;
-	a->links = nl;
+	if ((a->nlinks & 15) == 0) {
+		nl = (struct wiki_link *)realloc(
+			a->links, sizeof(struct wiki_link) * (size_t)(a->nlinks + 16));
+		if (!nl)
+			return -1;
+		a->links = nl;
+	}
 	a->links[a->nlinks].start = start;
 	a->links[a->nlinks].end = end;
 	a->links[a->nlinks].title_off = (uint16_t)a->link_titles_len;
@@ -397,36 +413,36 @@ static int add_link(struct wiki_article *a, uint32_t start, uint32_t end, const 
 	return 0;
 }
 
-/* Parse STORE payload into display text + link spans. */
+/* Parse STORE payload into display text + link spans (bulk copies). */
 static int parse_payload(struct wiki_article *a, const char *raw, uint32_t raw_len)
 {
 	uint32_t i = 0;
 
 	a->len = 0;
 	a->nlinks = 0;
+	a->link_titles_len = 0;
+	if (art_ensure(a, raw_len + 64) != 0)
+		return -1;
+
 	while (i < raw_len) {
 		if (raw[i] == '\x01') {
-			/* Heading line until \n */
-			i++;
-			while (i < raw_len && raw[i] != '\n') {
-				if (art_putc(a, raw[i], STY_HEADING | STY_BOLD) != 0)
-					return -1;
+			uint32_t start = ++i;
+			while (i < raw_len && raw[i] != '\n')
 				i++;
-			}
+			if (art_append(a, raw + start, i - start, STY_HEADING | STY_BOLD) != 0)
+				return -1;
 			if (i < raw_len && raw[i] == '\n') {
-				if (art_putc(a, CH_PARA, 0) != 0)
+				if (art_append(a, "\n", 1, 0) != 0)
 					return -1;
 				i++;
 			}
 			continue;
 		}
 		if (raw[i] == '[' && i + 1 < raw_len && raw[i + 1] == '[') {
-			uint32_t j = i + 2;
-			uint32_t pipe = 0;
-			char target[WIKI_TITLE_MAX];
-			char label[WIKI_TITLE_MAX];
-			int tlen = 0, llen = 0;
-			uint32_t start;
+			uint32_t j = i + 2, pipe = 0, start;
+			const char *target;
+			const char *label;
+			uint16_t tlen = 0, llen = 0;
 
 			while (j + 1 < raw_len && !(raw[j] == ']' && raw[j + 1] == ']')) {
 				if (raw[j] == '|' && !pipe)
@@ -434,43 +450,43 @@ static int parse_payload(struct wiki_article *a, const char *raw, uint32_t raw_l
 				j++;
 			}
 			if (j + 1 >= raw_len) {
-				/* Unclosed: emit literally */
-				if (art_putc(a, raw[i], 0) != 0)
+				if (art_append(a, raw + i, 1, 0) != 0)
 					return -1;
 				i++;
 				continue;
 			}
 			if (pipe) {
-				uint32_t k;
-				for (k = i + 2; k < pipe && tlen < WIKI_TITLE_MAX - 1; k++)
-					target[tlen++] = raw[k];
-				for (k = pipe + 1; k < j && llen < WIKI_TITLE_MAX - 1; k++)
-					label[llen++] = raw[k];
+				target = raw + i + 2;
+				tlen = (uint16_t)(pipe - (i + 2));
+				label = raw + pipe + 1;
+				llen = (uint16_t)(j - (pipe + 1));
 			} else {
-				uint32_t k;
-				for (k = i + 2; k < j && tlen < WIKI_TITLE_MAX - 1; k++)
-					target[tlen++] = raw[k];
-				memcpy(label, target, (size_t)tlen);
+				target = raw + i + 2;
+				tlen = (uint16_t)(j - (i + 2));
+				label = target;
 				llen = tlen;
 			}
-			target[tlen] = '\0';
-			label[llen] = '\0';
+			if (tlen >= WIKI_TITLE_MAX)
+				tlen = WIKI_TITLE_MAX - 1;
+			if (llen >= WIKI_TITLE_MAX)
+				llen = WIKI_TITLE_MAX - 1;
 			start = a->len;
-			{
-				int k;
-				for (k = 0; k < llen; k++) {
-					if (art_putc(a, label[k], STY_LINK) != 0)
-						return -1;
-				}
-			}
-			if (llen > 0 && add_link(a, start, a->len, target) != 0)
+			if (llen > 0 && art_append(a, label, llen, STY_LINK) != 0)
+				return -1;
+			if (llen > 0 && add_link(a, start, a->len, target, tlen) != 0)
 				return -1;
 			i = j + 2;
 			continue;
 		}
-		if (art_putc(a, raw[i], 0) != 0)
-			return -1;
-		i++;
+		/* Run of plain text until special */
+		{
+			uint32_t start = i;
+			while (i < raw_len && raw[i] != '\x01' &&
+			       !(raw[i] == '[' && i + 1 < raw_len && raw[i + 1] == '['))
+				i++;
+			if (art_append(a, raw + start, i - start, 0) != 0)
+				return -1;
+		}
 	}
 	return 0;
 }
@@ -495,10 +511,13 @@ int wiki_load_article(struct wiki_pack *p, int entry_index, struct wiki_article 
 	if (wiki_read_title(p, &e, a->title, WIKI_TITLE_MAX) < 0)
 		return -1;
 
+	fd = shard_fd(p, (int)e.shard);
+	if (fd < 0)
+		return -1;
+
 	raw = (char *)malloc(len + 1);
 	if (!raw)
 		return -1;
-	fd = p->fd_shards[e.shard];
 	if (lseek(fd, (off_t)e.offset, SEEK_SET) < 0) {
 		free(raw);
 		return -1;
@@ -509,8 +528,6 @@ int wiki_load_article(struct wiki_pack *p, int entry_index, struct wiki_article 
 		return -1;
 	}
 	raw[len] = '\0';
-	a->nlinks = 0;
-	a->link_titles_len = 0;
 	if (parse_payload(a, raw, len) != 0) {
 		free(raw);
 		return -1;

@@ -27,7 +27,11 @@ IDX_SIZE = 20
 FLAG_REDIRECT = 0x0001
 SHARD_NONE = 0xFFFF
 DEFAULT_MAX_ARTICLE = 96 * 1024
-DEFAULT_SHARD_MB = 3500  # stay under FAT32 4 GiB
+# Small shards are critical on FAT/BlueSCSI: seeking into a multi-hundred-MB
+# file walks the FAT cluster chain from the start (can be tens of seconds).
+# Keep shards small so random article opens stay fast. Still well under the
+# FAT32 4 GiB file-size limit.
+DEFAULT_SHARD_MB = 2
 
 RE_REDIRECT = re.compile(r"#\s*REDIRECT\s*:?\s*\[\[([^\]]+)\]\]", re.I | re.S)
 RE_HEADING = re.compile(r"^(={2,6})\s*(.+?)\s*\1\s*$", re.M)
@@ -306,7 +310,7 @@ class ShardWriter:
         self._open_shard()
 
     def _path(self, i: int) -> str:
-        return os.path.join(self.outdir, f"articles.{i:03d}")
+        return os.path.join(self.outdir, f"articles.{i:04d}")
 
     def _open_shard(self) -> None:
         if self.fp:
@@ -352,6 +356,10 @@ def pack_dump(
     to_hda: Optional[str] = None,
 ) -> None:
     os.makedirs(outdir, exist_ok=True)
+    # Drop stale shard files from a previous pack (e.g. old 3-digit names).
+    for name in os.listdir(outdir):
+        if name.startswith("articles."):
+            os.remove(os.path.join(outdir, name))
     shards = ShardWriter(outdir, shard_mb * 1024 * 1024)
     entries: List[Entry] = []
     n_art = 0

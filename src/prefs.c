@@ -31,6 +31,7 @@ void prefs_init(struct nugwiki_prefs *p)
 	p->start_tab = START_TAB_SEARCH;
 	p->font = 1;
 	p->dark_mode = 0;
+	p->link_click = LINK_CLICK_SINGLE;
 }
 
 static void clamp(struct nugwiki_prefs *p)
@@ -44,6 +45,8 @@ static void clamp(struct nugwiki_prefs *p)
 	if (p->font < 0 || p->font > 3)
 		p->font = 1;
 	p->dark_mode = p->dark_mode ? 1 : 0;
+	if (p->link_click != LINK_CLICK_DOUBLE)
+		p->link_click = LINK_CLICK_SINGLE;
 }
 
 static int parse_int(const char *s)
@@ -90,6 +93,8 @@ void prefs_load(struct nugwiki_prefs *p)
 			p->font = parse_int(line + 5);
 		else if (strncmp(line, "dark_mode=", 10) == 0)
 			p->dark_mode = parse_int(line + 10);
+		else if (strncmp(line, "link_click=", 11) == 0)
+			p->link_click = parse_int(line + 11);
 	}
 	clamp(p);
 }
@@ -143,6 +148,7 @@ int prefs_save(const struct nugwiki_prefs *p)
 	w = append_kv(w, buf + sizeof(buf), "start_tab=", c.start_tab);
 	w = append_kv(w, buf + sizeof(buf), "font=", c.font);
 	w = append_kv(w, buf + sizeof(buf), "dark_mode=", c.dark_mode);
+	w = append_kv(w, buf + sizeof(buf), "link_click=", c.link_click);
 	n = (int)(w - buf);
 	fd = open(CFG_PREFS, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0)

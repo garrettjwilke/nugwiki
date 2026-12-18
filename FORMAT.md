@@ -7,7 +7,7 @@ Little-endian throughout. Corpus directory (e.g. `/root/nugwiki/`):
 | `wiki.meta` | 64-byte header |
 | `titles.dat` | concatenated title bytes (no NULs) |
 | `titles.idx` | sorted fixed records, one per title (incl. redirects) |
-| `articles.NNN` | article payloads, `NNN` = `000`…; each shard &lt; 4 GiB (FAT32) |
+| `articles.NNN` | article payloads, `NNN` = `000`…; keep shards small (~2 MiB default) so FAT seeks stay fast (still &lt; 4 GiB) |
 
 ## `wiki.meta` (64 bytes)
 

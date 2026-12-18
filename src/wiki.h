@@ -68,7 +68,8 @@ struct wiki_pack {
 	struct wiki_meta meta;
 	int fd_idx;
 	int fd_titles;
-	int *fd_shards; /* n_shards fds, -1 if closed */
+	int fd_shard;   /* lazily opened article shard (only one at a time) */
+	int shard_open; /* which shard fd_shard refers to, or -1 */
 	char title_buf[WIKI_TITLE_MAX];
 };
 

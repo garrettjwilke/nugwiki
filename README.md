@@ -15,9 +15,9 @@ python3 pack.py tests/fixture.xml /tmp/nugwiki_fixture --stats
 # Simple English (dump at repo root)
 python3 pack.py ../simplewiki-latest-pages-articles.xml.bz2 /tmp/nugwiki_simple --stats
 
-# Force many shards (FAT32 / scale check)
-python3 pack.py ../simplewiki-latest-pages-articles.xml.bz2 /tmp/nugwiki_simple \
-  --shard-mb 512 --stats
+# Default shard size is 2 MiB (important for FAT/BlueSCSI seek speed).
+# A single huge articles.000 makes random opens crawl while the FAT
+# cluster chain is walked from the start of the file.
 
 # Full English (same format; expect multi-GB bodies, many shards)
 # python3 pack.py enwiki-latest-pages-articles.xml.bz2 /tmp/nugwiki_en \

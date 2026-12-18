@@ -8,11 +8,15 @@
 #define START_TAB_SEARCH    0
 #define START_TAB_BOOKMARKS 1
 
+#define LINK_CLICK_SINGLE 0
+#define LINK_CLICK_DOUBLE 1
+
 struct nugwiki_prefs {
 	int scroll_lines;
-	int start_tab; /* START_TAB_SEARCH or START_TAB_BOOKMARKS */
-	int font;      /* 0..3 */
+	int start_tab;   /* START_TAB_SEARCH or START_TAB_BOOKMARKS */
+	int font;        /* 0..3 */
 	int dark_mode;
+	int link_click;  /* LINK_CLICK_SINGLE or LINK_CLICK_DOUBLE */
 };
 
 void prefs_init(struct nugwiki_prefs *p);
