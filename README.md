@@ -1,62 +1,82 @@
 # NugWiki
 
 Offline Wikipedia viewer for **Nugget Linux (`nugdesk`)**. Pack a Wikimedia
-`pages-articles` dump once on a host machine, copy the corpus to BlueSCSI FAT
-(`/root/nugwiki`), and browse by title with link following — without EPUB conversion.
+`pages-articles` dump once on a host machine, put the corpus on a dedicated
+BlueSCSI FAT image (`HD20_nugwiki.hda`), and browse by title with link
+following — without EPUB conversion.
 
 See [FORMAT.md](FORMAT.md) for the on-disk layout.
 
-## 1. Pack a corpus
+## Disk layout (BlueSCSI SD card)
+
+| Image | SCSI | Mount | Role |
+|-------|------|-------|------|
+| `HD00_nugget_linux_radius.hda` | 0 | `/` (romfs) | Boot + NugWiki app; `/etc/rc` mounts the others |
+| `HD10_home_directory.hda` | 1 | `/root` | Small writable Home (~100 MiB) for prefs/bookmarks |
+| `HD20_nugwiki.hda` | 2 | `/root/nugwiki` (RO) | Corpus only (`wiki.meta`, shards, …) |
+
+Prefs/bookmarks stay under `/root/.config/nugwiki/` on Home. The corpus image
+is read-only at runtime so Home stays small for routine SD updates.
+
+## 1. Prepare corpus → `data/`
+
+All packing and HD20 installs read from **`nugwiki/data/`** (gitignored).
+`scripts/setup-data.sh` accepts either a raw dump or an already-packed corpus:
 
 ```sh
-# Tiny fixture (tests)
-python3 pack.py tests/fixture.xml /tmp/nugwiki_fixture --stats
+# Pack the default dump (../simplewiki-latest-pages-articles.xml.bz2) → data/
+./scripts/setup-data.sh
 
-# Simple English (dump at repo root)
-python3 pack.py ../simplewiki-latest-pages-articles.xml.bz2 /tmp/nugwiki_simple --stats
+# Or pack an explicit dump
+./scripts/setup-data.sh ../simplewiki-latest-pages-articles.xml.bz2
 
-# Default shard size is 2 MiB (important for FAT/BlueSCSI seek speed).
-# A single huge articles.000 makes random opens crawl while the FAT
-# cluster chain is walked from the start of the file.
+# Or copy an already-converted corpus directory into data/
+./scripts/setup-data.sh /tmp/nugwiki_simple
 
-# Full English (same format; expect multi-GB bodies, many shards)
-# python3 pack.py enwiki-latest-pages-articles.xml.bz2 /tmp/nugwiki_en \
-#   --shard-mb 3500 --stats
+# Same via make
+make pack-data
+make pack-data SRC=../simplewiki-latest-pages-articles.xml.bz2
 ```
 
-Copy the output directory to the Mac’s Home volume as `/root/nugwiki/`
-(e.g. copy `/tmp/nugwiki_simple/*` onto the BlueSCSI FAT Home disk).
+Default shard size is 2 MiB (FAT/BlueSCSI seek speed). macfat also builds a
+fast-seek cluster map for large files.
 
-Title lookup uses external binary search on `titles.idx` (~20 seeks for
-Simple English’s ~380k entries). A separate prefix index is unnecessary at
-this scale; add one later only if typeahead on multi-million-title English
-feels slow.
+Tiny fixture (host tests only — not written to `data/`):
+
+```sh
+python3 pack.py tests/fixture.xml /tmp/nugwiki_fixture --stats
+```
 
 ## 2. Build the app + images
 
 ```sh
 make            # Radius binary + rebuild HD00_nugget_linux_radius.hda
 make hda        # same: NugWiki in Applications/ and /usr/bin/nugwiki
+                # (+ silent /etc/rc mount of scsi2 at /root/nugwiki)
 make 68000      # stock 68000 binary only
 make test       # host ASan tests + fixture pack + shard test
 ```
 
-### Pack onto HD10 Home (FAT → `/root/nugwiki`)
+### Pack onto HD20 corpus image
 
 ```sh
-# Full Simple English → grow HD10 if needed → /nugwiki on the image
+# Ensures data/ exists (packs default dump if needed) → HD20_nugwiki.hda
 make pack-hda
 
-# Or packer flag (same default image):
-python3 pack.py ../simplewiki-latest-pages-articles.xml.bz2 /tmp/nugwiki_simple \
-  --stats --to-hda
-
-# Rapid UI smoke test (tiny fixture on HD10)
+# Rapid UI smoke test (tiny fixture on HD20; does not touch data/)
 make pack-fixture-hda
 ```
 
-`HD10` defaults to `../HD10_home_directory.hda`. Override with `make pack-hda HD10=/path/to.img`.
-A previous image is saved as `HD10_home_directory.hda.bak` when the installer grows the disk.
+`HD20` defaults to `../HD20_nugwiki.hda`. Override with `make pack-hda HD20=/path/to.img`.
+The image is replaced in place (no `.bak`; re-run `make pack-hda` to rebuild).
+
+### Shrink Home after migrating off HD10
+
+If an older Home still carries a multi-hundred-MiB `nugwiki/` tree:
+
+```sh
+make shrink-home   # strip nugwiki/Wiki, recreate HD10 at 100 MiB (*.bak kept)
+```
 
 ## 3. Controls
 
@@ -78,3 +98,8 @@ Main window (stays open): **Search** and **Bookmarks** tabs. Articles open in a 
 | Close article window | Return to main (app keeps running) |
 
 Prefs/bookmarks live under `/root/.config/nugwiki/`.
+
+Title lookup uses external binary search on `titles.idx` (~20 seeks for
+Simple English’s ~380k entries). A separate prefix index is unnecessary at
+this scale; add one later only if typeahead on multi-million-title English
+feels slow.

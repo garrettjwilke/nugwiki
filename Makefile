@@ -4,15 +4,16 @@ PY          := $(if $(wildcard $(NUGGET_DIR)/.venv/bin/python3),$(abspath $(NUGG
 HDA_OUT     := $(abspath $(NUGGET_DIR))/floppy/HD00_nugget_linux_radius.hda
 APPS_DIR    := $(abspath $(NUGGET_DIR))/floppy/build/apps/Applications
 HD10        ?= $(abspath $(CURDIR)/../HD10_home_directory.hda)
+HD20        ?= $(abspath $(CURDIR)/../HD20_nugwiki.hda)
 DUMP        ?= ../simplewiki-latest-pages-articles.xml.bz2
-CORPUS      ?= /tmp/nugwiki_simple
+DATA        ?= $(abspath $(CURDIR)/data)
 FIXTURE_OUT ?= /tmp/nugwiki_fixture
 
 CORE_SRCS := src/wiki.c src/layout.c src/prefs.c src/bookmarks.c
 APP_SRCS  := src/nugwiki.c $(CORE_SRCS)
 APP_HDRS  := src/wiki.h src/layout.h src/prefs.h src/bookmarks.h
 
-.PHONY: all radius app 68000 hda test pack-fixture pack-simple pack-hda pack-fixture-hda lookup clean
+.PHONY: all radius app 68000 hda test pack-fixture pack-data pack-hda pack-fixture-hda shrink-home lookup clean
 
 # Default: Radius binary + rebuild HD00 with NugWiki in romfs + Applications
 all: hda
@@ -33,7 +34,8 @@ NugWiki: $(APP_SRCS) $(APP_HDRS)
 	    /userland/nugapp/build-app.sh /app/NugWiki $(addprefix /app/,$(APP_SRCS))'
 	ls -l NugWiki
 
-# Install NugWiki into /usr/bin/nugwiki (romfs) and Applications/NugWiki (HFS) on HD00
+# Install NugWiki into /usr/bin/nugwiki (romfs) and Applications/NugWiki (HFS) on HD00.
+# Also ensure /etc/rc mounts the NugWiki corpus image (HD20 / scsi2) at /root/nugwiki.
 hda: NugWiki
 	mkdir -p "$(APPS_DIR)"
 	cp NugWiki "$(APPS_DIR)/NugWiki"
@@ -46,8 +48,20 @@ hda: NugWiki
 	    mkdir -p "$$D/usr/bin"; \
 	    cp /app/NugWiki "$$D/usr/bin/nugwiki"; \
 	    chmod 0755 "$$D/usr/bin/nugwiki"; \
+	    if ! grep -q "scsi2 /root/nugwiki" "$$D/etc/rc" 2>/dev/null; then \
+	      printf "%s\n" \
+	        "mkdir -p /root/nugwiki" \
+	        "mount -t macfat -o ro scsi2 /root/nugwiki 2>/dev/null" \
+	        >> "$$D/etc/rc"; \
+	    fi; \
+	    # Prefer explicit scsi1 for Home if an older rootfs still has auto \
+	    sed -i "s|mount -t macfat auto /root|mount -t macfat scsi1 /root|g" "$$D/etc/rc"; \
+	    # Quiet any older "corpus mounted" boot chatter \
+	    sed -i "/NugWiki corpus mounted/d" "$$D/etc/rc"; \
+	    sed -i "s|mount -t macfat -o ro scsi2 /root/nugwiki 2>/dev/null && echo.*|mount -t macfat -o ro scsi2 /root/nugwiki 2>/dev/null|" "$$D/etc/rc"; \
 	    genromfs -f /floppy/build/romfs.bin -d "$$D" -V macplus; \
-	    ls -l "$$D/usr/bin/nugwiki" /floppy/build/romfs.bin'
+	    ls -l "$$D/usr/bin/nugwiki" /floppy/build/romfs.bin; \
+	    grep -E "macfat|nugwiki" "$$D/etc/rc" || true'
 	cd "$(abspath $(NUGGET_DIR))/floppy" && \
 	  WP=""; [ -d build/wallpapers ] && WP="--wallpapers build/wallpapers"; \
 	  "$(PY)" -I mkfloppy.py --header bootblock-header.bin --boot boot.bin --stage2 build/stage2.bin \
@@ -76,21 +90,26 @@ pack-fixture:
 	python3 pack.py tests/fixture.xml "$(FIXTURE_OUT)" --stats
 	@echo "Fixture corpus at $(FIXTURE_OUT)"
 
-pack-simple:
-	rm -rf "$(CORPUS)"
-	python3 pack.py "$(DUMP)" "$(CORPUS)" --stats
-	@echo "Simple English corpus at $(CORPUS)"
+# Ensure data/ has a packed corpus. Optional arg: DUMP file or existing corpus dir.
+#   make pack-data
+#   make pack-data SRC=../simplewiki-latest-pages-articles.xml.bz2
+#   make pack-data SRC=/tmp/nugwiki_simple
+pack-data:
+	./scripts/setup-data.sh $(if $(SRC),"$(SRC)",)
 
-# Pack Simple English and install onto HD10 FAT Home (/root/nugwiki). Grows HD10 if needed.
-pack-hda:
-	rm -rf "$(CORPUS)"
-	python3 pack.py "$(DUMP)" "$(CORPUS)" --stats --to-hda "$(HD10)"
-	@echo "Corpus on $(HD10) at /nugwiki (= /root/nugwiki)"
+# Install data/ onto dedicated HD20_nugwiki.hda (RO at /root/nugwiki on device).
+pack-hda: pack-data
+	./scripts/install-to-hda.sh "$(DATA)" "$(HD20)"
+	@echo "Corpus on $(HD20) (BlueSCSI HD20 / scsi2 → /root/nugwiki)"
 
-# Tiny fixture onto HD10 for rapid UI smoke tests
+# Tiny fixture onto HD20 for rapid UI smoke tests
 pack-fixture-hda:
 	rm -rf "$(FIXTURE_OUT)"
-	python3 pack.py tests/fixture.xml "$(FIXTURE_OUT)" --stats --to-hda "$(HD10)"
+	python3 pack.py tests/fixture.xml "$(FIXTURE_OUT)" --stats --to-hda "$(HD20)"
+
+# Strip corpus from HD10 Home and recreate as 100 MiB (prefs stay; previous → *.bak)
+shrink-home:
+	./scripts/shrink-home-hda.sh "$(HD10)"
 
 # Multi-shard stress: slice of Simple English with tiny shards (needs DUMP)
 pack-shard-test:

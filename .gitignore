@@ -1,3 +1,5 @@
 NugWiki
 NugWiki.gdb
 *.o
+# Packed corpus (multi-hundred MB); produce with scripts/setup-data.sh
+/data/

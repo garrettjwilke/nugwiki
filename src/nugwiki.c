@@ -236,6 +236,87 @@ static void busy_end(void)
 	}
 }
 
+/* Modal alert (Help-style): lines separated by '\n', OK / Return / Esc / close. */
+static void alert_modal(const char *title, const char *text)
+{
+	struct nug_event e;
+	const char *p, *q;
+	int fh = nug_font_h(NUG_SYSTEM);
+	int aw = 280, ah, bx, by, bw = 64;
+	int win, w, t, y, first;
+
+	if (!text)
+		return;
+	w = 200;
+	ah = 12 + fh / 2;
+	for (p = text; *p; p = *q ? q + 1 : q) {
+		q = strchr(p, '\n');
+		if (!q)
+			q = p + strlen(p);
+		t = nug_text_w(NUG_SYSTEM, p, (int)(q - p)) + 1;
+		if (t > w)
+			w = t;
+		ah += (*q == '\n' && q == p) ? fh / 2 + 1 : fh + 2;
+	}
+	aw = w + 32;
+	bx = aw - 16 - bw;
+	by = ah + 10;
+	ah = by + fh + 8 + 14;
+	win = nug_window(aw, ah, NUG_REDRAWS, title ? title : "NugWiki");
+	if (win < 0)
+		return;
+
+	for (;;) {
+		if (nug_event(&e, -1) < 0)
+			break;
+		if (e.win != win && e.type != NUG_CLOSED)
+			continue;
+		switch (e.type) {
+		case NUG_EXPOSE:
+			nug_fill(win, 0, 0, aw, ah, NUG_WHITE);
+			y = 12;
+			first = 1;
+			for (p = text; *p; p = *q ? q + 1 : q, first = 0) {
+				q = strchr(p, '\n');
+				if (!q)
+					q = p + strlen(p);
+				nug_text(win, 16, y, NUG_SYSTEM, NUG_TEXT_BLACK,
+					 p, (int)(q - p));
+				if (first)
+					nug_text(win, 17, y, NUG_SYSTEM, NUG_TEXT_BLACK,
+						 p, (int)(q - p));
+				y += (q == p) ? fh / 2 + 1 : fh + 2;
+				if (first)
+					y += fh / 2;
+			}
+			nug_frame(win, bx, by, bx + bw, by + fh + 8);
+			nug_frame(win, bx - 4, by - 3, bx + bw + 4, by + fh + 11);
+			nug_frame(win, bx - 3, by - 2, bx + bw + 3, by + fh + 10);
+			nug_text(win, bx + (bw - nug_text_w(NUG_SYSTEM, "OK", 2)) / 2,
+				 by + 4, NUG_SYSTEM, NUG_TEXT_BLACK, "OK", 2);
+			nug_show();
+			break;
+		case NUG_DOWN:
+			if (e.x >= bx && e.x < bx + bw && e.y >= by &&
+			    e.y < by + fh + 8)
+				goto done;
+			break;
+		case NUG_KEY:
+			if (e.n >= 1 && (e.key[0] == '\r' || e.key[0] == '\n' ||
+					 e.key[0] == ' ' ||
+					 (e.key[0] == 033 && e.n == 1)))
+				goto done;
+			break;
+		case NUG_CLOSED:
+			goto done;
+		default:
+			break;
+		}
+	}
+done:
+	nug_close(win);
+}
+
 /* ---- pack / search ---- */
 
 static int try_open_pack(const char *dir)
@@ -265,7 +346,12 @@ static void try_open_default_corpus(void)
 			return;
 		}
 	}
-	set_status("Open a corpus (File > Open...)");
+	set_status("No corpus at /root/nugwiki");
+	alert_modal("NugWiki",
+		    "No NugWiki data mounted at:\n"
+		    "/root/nugwiki\n"
+		    "\n"
+		    "Check your SD card for HD20_nugwiki.hda");
 }
 
 static void run_search(void)
@@ -1634,10 +1720,12 @@ int main(void)
 	nug_min_size(main_win, 300, 160);
 
 	try_open_default_corpus();
-	if (main_tab == TAB_BOOKMARKS)
-		set_status("Bookmarks");
-	else
-		set_status("Type a title, then Return");
+	if (pack_open) {
+		if (main_tab == TAB_BOOKMARKS)
+			set_status("Bookmarks");
+		else
+			set_status("Type a title, then Return");
+	}
 	draw_main();
 
 	while (nug_event(&e, -1) >= 0) {

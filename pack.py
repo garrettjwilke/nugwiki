@@ -529,8 +529,9 @@ def main() -> int:
         nargs="?",
         const=True,
         default=None,
-        help="after a successful pack, install corpus onto FAT Home image "
-        "(default: ../HD10_home_directory.hda). Grows the image if needed.",
+        help="after a successful pack, install corpus onto dedicated FAT "
+        "image (default: ../HD20_nugwiki.hda). Creates/replaces the image. "
+        "Prefer: scripts/setup-data.sh then make pack-hda (uses data/).",
     )
     args = ap.parse_args()
     to_hda = None
@@ -538,14 +539,18 @@ def main() -> int:
         to_hda = os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
             "..",
-            "HD10_home_directory.hda",
+            "HD20_nugwiki.hda",
         )
         to_hda = os.path.normpath(to_hda)
     elif isinstance(args.to_hda, str):
         to_hda = args.to_hda
+    # Default outdir "data" next to pack.py when caller passes that path
+    outdir = args.outdir
+    if outdir in (".", "data"):
+        outdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
     pack_dump(
         args.dump,
-        args.outdir,
+        outdir,
         max_article=args.max_article_kb * 1024,
         shard_mb=args.shard_mb,
         max_articles=args.max_articles,
