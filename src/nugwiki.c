@@ -1543,7 +1543,7 @@ static void save_geom_if_dirty(void)
 
 static void ensure_art_window(void)
 {
-	int flags = NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS;
+	int flags = NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS | NUG_MAX_NO_TITLE;
 	if (art_win >= 0)
 		return;
 	if (art_max)
@@ -1865,7 +1865,7 @@ static void draw_pane_content(int pi)
 	}
 
 	nug_fill(art_win, x0, y0, x1, y1, dark_mode() ? NUG_BLACK : NUG_WHITE);
-	nug_bits(art_win, ox, oy, text_w, text_h, page_bm, NUG_COPY);
+	nug_bits_stride(art_win, ox, oy, text_w, text_h, page_bm, stride, NUG_COPY);
 	draw_scrollbar_for_pane(pi);
 	if (pi == focus_pane) {
 		nug_frame(art_win, x0, y0, x1, y1);
@@ -1967,7 +1967,7 @@ static void draw_pane_scroll(int pi, int old_top)
 		for (i = 0; i < nwords; i++)
 			page_bm[i] ^= 0xffffu;
 	}
-	nug_bits(art_win, ox, oy + strip_y0, text_w, strip_h, page_bm, NUG_COPY);
+	nug_bits_stride(art_win, ox, oy + strip_y0, text_w, strip_h, page_bm, stride, NUG_COPY);
 	draw_scrollbar_for_pane(pi);
 }
 
