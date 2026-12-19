@@ -4,7 +4,8 @@ PY          := $(if $(wildcard $(NUGGET_DIR)/.venv/bin/python3),$(abspath $(NUGG
 HDA_OUT     := $(abspath $(NUGGET_DIR))/floppy/HD00_nugget_linux_radius.hda
 APPS_DIR    := $(abspath $(NUGGET_DIR))/floppy/build/apps/Applications
 HD10        ?= $(abspath $(CURDIR)/../HD10_home_directory.hda)
-HD20        ?= $(abspath $(CURDIR)/../HD20_nugwiki.hda)
+HD20        ?= $(abspath $(CURDIR)/../HD20_apps.hda)
+HD30        ?= $(abspath $(CURDIR)/../HD30_nugwiki.hda)
 DUMP        ?= ../simplewiki-latest-pages-articles.xml.bz2
 DATA        ?= $(abspath $(CURDIR)/data)
 FIXTURE_OUT ?= /tmp/nugwiki_fixture
@@ -34,8 +35,8 @@ NugWiki: $(APP_SRCS) $(APP_HDRS)
 	    /userland/nugapp/build-app.sh /app/NugWiki $(addprefix /app/,$(APP_SRCS))'
 	ls -l NugWiki
 
-# Install NugWiki into /usr/bin/nugwiki (romfs) and Applications/NugWiki (HFS) on HD00.
-# Also ensure /etc/rc mounts the NugWiki corpus image (HD20 / scsi2) at /root/nugwiki.
+# Install NugWiki into /usr/bin/nugwiki (romfs) and rebuild HD00 + HD20_apps.hda.
+# Also ensure /etc/rc mounts the NugWiki corpus image (HD30 / scsi3) at /root/nugwiki.
 hda: NugWiki
 	mkdir -p "$(APPS_DIR)"
 	cp NugWiki "$(APPS_DIR)/NugWiki"
@@ -48,27 +49,28 @@ hda: NugWiki
 	    mkdir -p "$$D/usr/bin"; \
 	    cp /app/NugWiki "$$D/usr/bin/nugwiki"; \
 	    chmod 0755 "$$D/usr/bin/nugwiki"; \
-	    if ! grep -q "scsi2 /root/nugwiki" "$$D/etc/rc" 2>/dev/null; then \
+	    sed -i "s|mount -t macfat -o ro scsi2 /root/nugwiki|mount -t macfat -o ro scsi3 /root/nugwiki|g" "$$D/etc/rc"; \
+	    if ! grep -q "scsi3 /root/nugwiki" "$$D/etc/rc" 2>/dev/null; then \
 	      printf "%s\n" \
 	        "mkdir -p /root/nugwiki" \
-	        "mount -t macfat -o ro scsi2 /root/nugwiki 2>/dev/null" \
+	        "mount -t macfat -o ro scsi3 /root/nugwiki 2>/dev/null" \
 	        >> "$$D/etc/rc"; \
 	    fi; \
 	    sed -i "s|mount -t macfat auto /root|mount -t macfat scsi1 /root|g" "$$D/etc/rc"; \
 	    sed -i "/NugWiki corpus mounted/d" "$$D/etc/rc"; \
-	    sed -i "s|mount -t macfat -o ro scsi2 /root/nugwiki 2>/dev/null && echo.*|mount -t macfat -o ro scsi2 /root/nugwiki 2>/dev/null|" "$$D/etc/rc"; \
+	    sed -i "s|mount -t macfat -o ro scsi3 /root/nugwiki 2>/dev/null && echo.*|mount -t macfat -o ro scsi3 /root/nugwiki 2>/dev/null|" "$$D/etc/rc"; \
 	    genromfs -f /floppy/build/romfs.bin -d "$$D" -V macplus; \
 	    ls -l "$$D/usr/bin/nugwiki" /floppy/build/romfs.bin; \
 	    grep -E "macfat|nugwiki" "$$D/etc/rc" || true'
 	cd "$(abspath $(NUGGET_DIR))/floppy" && \
-	  WP=""; [ -d build/wallpapers ] && WP="--wallpapers build/wallpapers"; \
 	  "$(PY)" -I mkfloppy.py --header bootblock-header.bin --boot boot.bin --stage2 build/stage2.bin \
 	    --stream hd,DESKTOP,build/stream-hd.bin --root build/romfs.bin \
-	    --size $$((5 * 1024 * 1024)) --volname "Nugget HD" --apps build/apps $$WP \
+	    --size $$((3 * 1024 * 1024)) --volname "Nugget HD" \
 	    --out nugget-68k-radius-hd.dsk && \
-	  python3 -I mkhda.py nugget-68k-radius-hd.dsk build/scsidrvr.bin HD00_nugget_linux_radius.hda
-	ls -lh "$(HDA_OUT)"
-	@echo "NugWiki installed into $(HDA_OUT) (Applications + /usr/bin/nugwiki)"
+	  python3 -I mkhda.py nugget-68k-radius-hd.dsk build/scsidrvr.bin HD00_nugget_linux_radius.hda && \
+	  ./mkapps-hda.sh build/apps "$(HD20)"
+	ls -lh "$(HDA_OUT)" "$(HD20)"
+	@echo "NugWiki installed into $(HDA_OUT) (/usr/bin/nugwiki) and $(HD20) (/apps/NugWiki)"
 
 68000: $(APP_SRCS) $(APP_HDRS)
 	docker run --rm -v macplus-xtools:/home/build/x-tools -v macplus-work:/home/build/work \
@@ -95,15 +97,15 @@ pack-fixture:
 pack-data:
 	./scripts/setup-data.sh $(if $(SRC),"$(SRC)",)
 
-# Install data/ onto dedicated HD20_nugwiki.hda (RO at /root/nugwiki on device).
+# Install data/ onto dedicated HD30_nugwiki.hda (RO at /root/nugwiki on device).
 pack-hda: pack-data
-	./scripts/install-to-hda.sh "$(DATA)" "$(HD20)"
-	@echo "Corpus on $(HD20) (BlueSCSI HD20 / scsi2 → /root/nugwiki)"
+	./scripts/install-to-hda.sh "$(DATA)" "$(HD30)"
+	@echo "Corpus on $(HD30) (BlueSCSI HD30 / scsi3 → /root/nugwiki)"
 
-# Tiny fixture onto HD20 for rapid UI smoke tests
+# Tiny fixture onto HD30 for rapid UI smoke tests
 pack-fixture-hda:
 	rm -rf "$(FIXTURE_OUT)"
-	python3 pack.py tests/fixture.xml "$(FIXTURE_OUT)" --stats --to-hda "$(HD20)"
+	python3 pack.py tests/fixture.xml "$(FIXTURE_OUT)" --stats --to-hda "$(HD30)"
 
 # Strip corpus from HD10 Home and recreate as 100 MiB (prefs stay; previous → *.bak)
 shrink-home:

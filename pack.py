@@ -682,7 +682,7 @@ def main() -> int:
         const=True,
         default=None,
         help="after a successful pack, install corpus onto dedicated FAT "
-        "image (default: ../HD20_nugwiki.hda). Creates/replaces the image. "
+        "image (default: ../HD30_nugwiki.hda). Creates/replaces the image. "
         "Prefer: scripts/setup-data.sh then make pack-hda (uses data/).",
     )
     args = ap.parse_args()
@@ -691,7 +691,7 @@ def main() -> int:
         to_hda = os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
             "..",
-            "HD20_nugwiki.hda",
+            "HD30_nugwiki.hda",
         )
         to_hda = os.path.normpath(to_hda)
     elif isinstance(args.to_hda, str):

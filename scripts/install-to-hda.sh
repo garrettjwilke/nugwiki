@@ -2,17 +2,17 @@
 # Install a NugWiki corpus onto a dedicated FAT32 BlueSCSI image (macOS).
 #
 # Usage:
-#   ./scripts/install-to-hda.sh [CORPUS_DIR] [PATH_TO_HD20.hda]
+#   ./scripts/install-to-hda.sh [CORPUS_DIR] [PATH_TO_HD30.hda]
 #
-# Default corpus: ../data (from setup-data.sh). Default image: ../../HD20_nugwiki.hda
-# (or HDD_IMG / HD20). Creates or replaces the image sized to fit the corpus.
+# Default corpus: ../data (from setup-data.sh). Default image: ../../HD30_nugwiki.hda
+# (or HDD_IMG / HD30). Creates or replaces the image sized to fit the corpus.
 # Corpus files go at the image root so that
-# `mount -t macfat -o ro scsi2 /root/nugwiki` yields /root/nugwiki/wiki.meta etc.
+# `mount -t macfat -o ro scsi3 /root/nugwiki` yields /root/nugwiki/wiki.meta etc.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 CORPUS="${1:-${NUGWIKI_DATA:-$REPO/data}}"
-IMG="${2:-${HDD_IMG:-${HD20:-$REPO/../HD20_nugwiki.hda}}}"
+IMG="${2:-${HDD_IMG:-${HD30:-$REPO/../HD30_nugwiki.hda}}}"
 VOLNAME="${NUGWIKI_VOLNAME:-NUGWIKI}"
 
 if [ ! -d "$CORPUS" ]; then
@@ -145,5 +145,5 @@ if [ -d "$MNT/a" ]; then
 	echo "Shard dirs under a/: $(find "$MNT/a" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
 fi
 df -h "$MNT"
-echo "Done — place as HD20_nugwiki.hda on the BlueSCSI SD card;"
-echo "        nugget-linux mounts scsi2 RO at /root/nugwiki."
+echo "Done — place as HD30_nugwiki.hda on the BlueSCSI SD card;"
+echo "        nugget-linux mounts scsi3 RO at /root/nugwiki."
