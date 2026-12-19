@@ -110,8 +110,9 @@ quits (and can save the session).
 | Double-click | Open article (with “Loading article…” popup) |
 | Bookmarks + Delete/Backspace, or Edit > Delete Bookmark | Confirm, then remove selected bookmark |
 | Cmd-D | Bookmark current article |
+| Go > Random Article | Open random article in current page (or new tab per Settings) |
 | Go > Wiki Game… | Start a links-only round (manual/random start and end); no tabs, back, or search; TOC jumps don’t count as clicks; shows timer, clicks, and path; Go > End Wiki Game exits |
-| NugWiki > Settings… | Scroll, start tab, session, link click, font, dark |
+| NugWiki > Settings… | Sidebar groups: General (start tab, link click, random article behavior), Reading, Appearance, Session |
 | Click tab | Switch tab |
 | Click tab **x** | Close that tab (last tab → new Search) |
 | Tab strip **+** / Go → New Tab / Cmd-T | New Search/Bookmarks tab |

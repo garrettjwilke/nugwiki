@@ -27,6 +27,7 @@ struct nugwiki_prefs {
 	int font;        /* 0..3 */
 	int dark_mode;
 	int link_click;  /* LINK_CLICK_SINGLE or LINK_CLICK_DOUBLE */
+	int random_new_tab; /* 0: replace current tab, 1: open in new tab */
 	int save_tabs;   /* 0/1: persist article tabs on quit */
 	int toc_open;    /* 0/1: TOC sidebar expanded */
 	int toc_side;    /* TOC_SIDE_LEFT or TOC_SIDE_RIGHT */

@@ -106,17 +106,18 @@ enum { H_NONE, H_UP, H_DN, H_PUP, H_PDN, H_THUMB };
 #define PANE_MIN  120
 #define ART_TAB_MAX SESSION_TAB_MAX
 
-#define SW_W       460
-#define SW_H       318
-#define SW_ROW0    26
-#define SW_LEFT_X  14
-#define SW_RIGHT_X 242
-#define SW_MID     230
+#define SW_W       440
+#define SW_H       250
+#define SW_SIDE_W  126
+#define SW_ITEM_Y0 12
+#define SW_ITEM_H  20
+#define SW_CONTENT_X 140
 #define SW_BTN_W   72
 #define SW_BTN_H   20
-#define SW_CANCEL_X  150
-#define SW_OK_X      238
-#define SW_BTN_Y     286
+#define SW_BTN_Y   (SW_H - 34)
+#define SW_OK_X    (SW_W - 14 - SW_BTN_W)
+#define SW_CANCEL_X (SW_OK_X - 12 - SW_BTN_W)
+#define SW_MAX_HITS 24
 #define PTR_MAX    48
 
 struct art_tab {
@@ -207,6 +208,11 @@ static int bwin_w = 260;
 static unsigned short *page_bm;
 static int page_bm_bytes;
 
+struct sw_hit {
+	int x0, y0, x1, y1;
+	int kind, val;
+};
+
 static int sw_scroll_pick;
 static int sw_start_pick;
 static int sw_link_pick;
@@ -214,7 +220,11 @@ static int sw_font_pick;
 static int sw_dark_pick;
 static int sw_save_pick;
 static int sw_toc_side_pick;
+static int sw_random_pick;
+static int sw_page;
 static int sw_held = -1;
+static struct sw_hit sw_hits[SW_MAX_HITS];
+static int sw_nhits;
 static const int sw_scroll_opts[] = { 6, 8, 10, 12 };
 
 static void draw_article(void);
@@ -2435,7 +2445,7 @@ static void go_random(void)
 	if (wiki_read_title(&pack, &e, tbuf, sizeof(tbuf)) < 0)
 		scat(tbuf, "...");
 	busy_show("Loading article: ", tbuf);
-	open_entry(pick, 0, 1);
+	open_entry(pick, 0, prefs.random_new_tab ? 1 : 0);
 }
 
 static void toggle_split(void)
@@ -3381,9 +3391,40 @@ static uint32_t xy_to_offset(int pi, int x, int y)
 
 /* ---- settings ---- */
 
+enum {
+	SWA_NONE,
+	SWA_PAGE,
+	SWA_SCROLL,
+	SWA_START,
+	SWA_LINK,
+	SWA_RANDOM,
+	SWA_TOC_SIDE,
+	SWA_FONT,
+	SWA_DARK,
+	SWA_SAVE
+};
+
+static const char *sw_page_names[] = {
+	"General", "Reading", "Appearance", "Session"
+};
+#define SW_NPAGES 4
+
 static int sw_row_h(void)
 {
 	return nug_font_h(NUG_SYSTEM) + 2;
+}
+
+static void sw_record_hit(int x0, int y0, int x1, int y1, int kind, int val)
+{
+	if (sw_nhits >= SW_MAX_HITS)
+		return;
+	sw_hits[sw_nhits].x0 = x0;
+	sw_hits[sw_nhits].y0 = y0;
+	sw_hits[sw_nhits].x1 = x1;
+	sw_hits[sw_nhits].y1 = y1;
+	sw_hits[sw_nhits].kind = kind;
+	sw_hits[sw_nhits].val = val;
+	sw_nhits++;
 }
 
 static void sw_draw_btn(int which, int on)
@@ -3402,85 +3443,144 @@ static void sw_draw_btn(int which, int on)
 		 on ? NUG_TEXT_WHITE : NUG_TEXT_BLACK, lab, (int)strlen(lab));
 }
 
-static void sw_radio(int x, int y, int on, const char *lab)
-{
-	nug_frame(swin, x, y + 1, x + 12, y + 13);
-	if (on)
-		nug_fill(swin, x + 3, y + 4, x + 9, y + 10, NUG_BLACK);
-	nug_text(swin, x + 20, y + 1, NUG_SYSTEM, NUG_TEXT_BLACK, lab, (int)strlen(lab));
-}
-
 static void sw_heading(int x, int y, const char *lab)
 {
 	nug_text(swin, x, y, NUG_SYSTEM, NUG_TEXT_BLACK, lab, (int)strlen(lab));
 }
 
+static void sw_radio_at(int x, int y, int on, const char *lab, int kind, int val)
+{
+	int w = nug_text_w(NUG_SYSTEM, lab, (int)strlen(lab));
+
+	nug_frame(swin, x, y + 1, x + 12, y + 13);
+	if (on)
+		nug_fill(swin, x + 3, y + 4, x + 9, y + 10, NUG_BLACK);
+	nug_text(swin, x + 20, y + 1, NUG_SYSTEM, NUG_TEXT_BLACK,
+		 lab, (int)strlen(lab));
+	sw_record_hit(x - 4, y, x + 20 + w + 4, y + sw_row_h(), kind, val);
+}
+
+static void sw_draw_sidebar(void)
+{
+	int i;
+
+	for (i = 0; i < SW_NPAGES; i++) {
+		const char *lab = sw_page_names[i];
+		int y = SW_ITEM_Y0 + i * SW_ITEM_H;
+
+		if (i == sw_page) {
+			nug_fill(swin, 4, y, SW_SIDE_W - 4, y + SW_ITEM_H - 2,
+				 NUG_BLACK);
+			nug_text(swin, 12, y + 3, NUG_SYSTEM, NUG_TEXT_WHITE,
+				 lab, (int)strlen(lab));
+		} else {
+			nug_text(swin, 12, y + 3, NUG_SYSTEM, NUG_TEXT_BLACK,
+				 lab, (int)strlen(lab));
+		}
+		sw_record_hit(0, y, SW_SIDE_W, y + SW_ITEM_H, SWA_PAGE, i);
+	}
+}
+
 static void sw_draw(void)
 {
-	int i, y, rh = sw_row_h(), lx = SW_LEFT_X, rx = SW_RIGHT_X;
+	int i, y, rh = sw_row_h(), lx = SW_CONTENT_X;
 	char line[40];
 
 	if (swin < 0)
 		return;
+	sw_nhits = 0;
 	nug_fill(swin, 0, 0, SW_W, SW_H, NUG_WHITE);
-	nug_fill(swin, SW_MID, 8, SW_MID + 1, SW_BTN_Y - 10, NUG_BLACK);
+	sw_draw_sidebar();
+	nug_fill(swin, SW_SIDE_W, 0, SW_SIDE_W + 1, SW_H, NUG_BLACK);
 
-	sw_heading(lx, 8, "Scroll speed");
-	y = SW_ROW0;
-	for (i = 0; i < 4; i++) {
-		int v = sw_scroll_opts[i];
-		line[0] = '\0';
-		if (v >= 10) {
-			line[0] = (char)('0' + v / 10);
-			line[1] = (char)('0' + v % 10);
-			line[2] = '\0';
-		} else {
-			line[0] = (char)('0' + v);
-			line[1] = '\0';
+	sw_heading(lx, 8, sw_page_names[sw_page]);
+	nug_text(swin, lx + 1, 8, NUG_SYSTEM, NUG_TEXT_BLACK,
+		 sw_page_names[sw_page], (int)strlen(sw_page_names[sw_page]));
+	nug_fill(swin, lx, 24, SW_W - 12, 25, NUG_BLACK);
+
+	y = 32;
+	switch (sw_page) {
+	case 0: /* General */
+		sw_heading(lx, y, "Open to");
+		y += rh;
+		sw_radio_at(lx, y, sw_start_pick == START_TAB_SEARCH,
+			    "Search", SWA_START, START_TAB_SEARCH);
+		y += rh;
+		sw_radio_at(lx, y, sw_start_pick == START_TAB_BOOKMARKS,
+			    "Bookmarks", SWA_START, START_TAB_BOOKMARKS);
+		y += rh + 4;
+		sw_heading(lx, y, "Follow links");
+		y += rh;
+		sw_radio_at(lx, y, sw_link_pick == LINK_CLICK_SINGLE,
+			    "Single click", SWA_LINK, LINK_CLICK_SINGLE);
+		y += rh;
+		sw_radio_at(lx, y, sw_link_pick == LINK_CLICK_DOUBLE,
+			    "Double click", SWA_LINK, LINK_CLICK_DOUBLE);
+		y += rh + 4;
+		sw_heading(lx, y, "Random article");
+		y += rh;
+		sw_radio_at(lx, y, sw_random_pick == 0,
+			    "Replace current page", SWA_RANDOM, 0);
+		y += rh;
+		sw_radio_at(lx, y, sw_random_pick == 1,
+			    "Open in a new tab", SWA_RANDOM, 1);
+		break;
+	case 1: /* Reading */
+		sw_heading(lx, y, "Scroll speed");
+		y += rh;
+		for (i = 0; i < 4; i++) {
+			int v = sw_scroll_opts[i];
+
+			line[0] = '\0';
+			if (v >= 10) {
+				line[0] = (char)('0' + v / 10);
+				line[1] = (char)('0' + v % 10);
+				line[2] = '\0';
+			} else {
+				line[0] = (char)('0' + v);
+				line[1] = '\0';
+			}
+			scat(line, " lines");
+			sw_radio_at(lx, y, sw_scroll_pick == v, line,
+				    SWA_SCROLL, i);
+			y += rh;
 		}
-		scat(line, " lines");
-		sw_radio(lx, y + i * rh, sw_scroll_pick == v, line);
+		y += 4;
+		sw_heading(lx, y, "TOC sidebar");
+		y += rh;
+		sw_radio_at(lx, y, sw_toc_side_pick == TOC_SIDE_LEFT,
+			    "Left", SWA_TOC_SIDE, TOC_SIDE_LEFT);
+		y += rh;
+		sw_radio_at(lx, y, sw_toc_side_pick == TOC_SIDE_RIGHT,
+			    "Right", SWA_TOC_SIDE, TOC_SIDE_RIGHT);
+		break;
+	case 2: /* Appearance */
+		sw_heading(lx, y, "Font");
+		y += rh;
+		for (i = 0; i < 4; i++) {
+			sw_radio_at(lx, y, sw_font_pick == i, fonts[i].label,
+				    SWA_FONT, i);
+			y += rh;
+		}
+		y += 4;
+		sw_heading(lx, y, "Theme");
+		y += rh;
+		sw_radio_at(lx, y, sw_dark_pick == 0, "Light",
+			    SWA_DARK, 0);
+		y += rh;
+		sw_radio_at(lx, y, sw_dark_pick == 1, "Dark",
+			    SWA_DARK, 1);
+		break;
+	case 3: /* Session */
+		sw_heading(lx, y, "Tabs on quit");
+		y += rh;
+		sw_radio_at(lx, y, sw_save_pick == 1, "Save tabs on quit",
+			    SWA_SAVE, 1);
+		y += rh;
+		sw_radio_at(lx, y, sw_save_pick == 0, "Don't save tabs",
+			    SWA_SAVE, 0);
+		break;
 	}
-
-	y = SW_ROW0 + 4 * rh + 6;
-	sw_heading(lx, y, "Open to");
-	y += rh;
-	sw_radio(lx, y, sw_start_pick == START_TAB_SEARCH, "Search");
-	y += rh;
-	sw_radio(lx, y, sw_start_pick == START_TAB_BOOKMARKS, "Bookmarks");
-
-	y += rh + 4;
-	sw_heading(lx, y, "Follow links");
-	y += rh;
-	sw_radio(lx, y, sw_link_pick == LINK_CLICK_SINGLE, "Single click");
-	y += rh;
-	sw_radio(lx, y, sw_link_pick == LINK_CLICK_DOUBLE, "Double click");
-
-	y += rh + 4;
-	sw_heading(lx, y, "TOC sidebar");
-	y += rh;
-	sw_radio(lx, y, sw_toc_side_pick == TOC_SIDE_LEFT, "Left");
-	y += rh;
-	sw_radio(lx, y, sw_toc_side_pick == TOC_SIDE_RIGHT, "Right");
-
-	sw_heading(rx, 8, "Font");
-	y = SW_ROW0;
-	for (i = 0; i < 4; i++)
-		sw_radio(rx, y + i * rh, sw_font_pick == i, fonts[i].label);
-
-	y = SW_ROW0 + 4 * rh + 6;
-	sw_heading(rx, y, "Appearance");
-	y += rh;
-	sw_radio(rx, y, sw_dark_pick == 0, "Light");
-	y += rh;
-	sw_radio(rx, y, sw_dark_pick == 1, "Dark");
-
-	y += rh + 4;
-	sw_heading(rx, y, "Session");
-	y += rh;
-	sw_radio(rx, y, sw_save_pick == 1, "Save tabs on quit");
-	y += rh;
-	sw_radio(rx, y, sw_save_pick == 0, "Don't save tabs");
 
 	sw_draw_btn(0, sw_held == 0);
 	sw_draw_btn(1, sw_held == 1);
@@ -3505,10 +3605,12 @@ static void settings_open(void)
 		sw_scroll_pick = SCROLL_LINES_DEF;
 	sw_start_pick = prefs.start_tab;
 	sw_link_pick = prefs.link_click;
+	sw_random_pick = prefs.random_new_tab ? 1 : 0;
 	sw_font_pick = prefs.font;
 	sw_dark_pick = prefs.dark_mode;
 	sw_save_pick = prefs.save_tabs ? 1 : 0;
 	sw_toc_side_pick = prefs.toc_side;
+	sw_page = 0;
 	sw_held = -1;
 	swin = nug_window(SW_W, SW_H, NUG_REDRAWS, "NugWiki Settings");
 	if (swin < 0) {
@@ -3527,6 +3629,7 @@ static void settings_apply(void)
 	prefs.scroll_lines = sw_scroll_pick;
 	prefs.start_tab = sw_start_pick;
 	prefs.link_click = sw_link_pick;
+	prefs.random_new_tab = sw_random_pick ? 1 : 0;
 	prefs.font = sw_font_pick;
 	prefs.dark_mode = sw_dark_pick;
 	prefs.save_tabs = sw_save_pick ? 1 : 0;
@@ -3546,13 +3649,49 @@ static void settings_apply(void)
 	draw_article();
 }
 
+static void sw_apply_hit(int kind, int val)
+{
+	switch (kind) {
+	case SWA_PAGE:
+		if (val >= 0 && val < SW_NPAGES)
+			sw_page = val;
+		break;
+	case SWA_SCROLL:
+		if (val >= 0 && val < 4)
+			sw_scroll_pick = sw_scroll_opts[val];
+		break;
+	case SWA_START:
+		sw_start_pick = val;
+		break;
+	case SWA_LINK:
+		sw_link_pick = val;
+		break;
+	case SWA_RANDOM:
+		sw_random_pick = val;
+		break;
+	case SWA_TOC_SIDE:
+		sw_toc_side_pick = val;
+		break;
+	case SWA_FONT:
+		if (val >= 0 && val < 4)
+			sw_font_pick = val;
+		break;
+	case SWA_DARK:
+		sw_dark_pick = val;
+		break;
+	case SWA_SAVE:
+		sw_save_pick = val;
+		break;
+	}
+	sw_draw();
+}
+
 static int settings_event(struct nug_event *e)
 {
-	int rh, y, i, lx = SW_LEFT_X, rx = SW_RIGHT_X;
+	int i;
 
 	if (swin < 0 || e->win != swin)
 		return 0;
-	rh = sw_row_h();
 	switch (e->type) {
 	case NUG_CLOSED:
 		settings_close();
@@ -3570,87 +3709,14 @@ static int settings_event(struct nug_event *e)
 			sw_draw();
 			return 1;
 		}
-		if (e->x < SW_MID) {
-			y = SW_ROW0;
-			for (i = 0; i < 4; i++) {
-				if (e->y >= y + i * rh && e->y < y + (i + 1) * rh) {
-					sw_scroll_pick = sw_scroll_opts[i];
-					sw_draw();
-					return 1;
-				}
-			}
-			y = SW_ROW0 + 4 * rh + 6 + rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_start_pick = START_TAB_SEARCH;
-				sw_draw();
-				return 1;
-			}
-			y += rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_start_pick = START_TAB_BOOKMARKS;
-				sw_draw();
-				return 1;
-			}
-			y += rh + 4 + rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_link_pick = LINK_CLICK_SINGLE;
-				sw_draw();
-				return 1;
-			}
-			y += rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_link_pick = LINK_CLICK_DOUBLE;
-				sw_draw();
-				return 1;
-			}
-			y += rh + 4 + rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_toc_side_pick = TOC_SIDE_LEFT;
-				sw_draw();
-				return 1;
-			}
-			y += rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_toc_side_pick = TOC_SIDE_RIGHT;
-				sw_draw();
-				return 1;
-			}
-		} else {
-			y = SW_ROW0;
-			for (i = 0; i < 4; i++) {
-				if (e->y >= y + i * rh && e->y < y + (i + 1) * rh) {
-					sw_font_pick = i;
-					sw_draw();
-					return 1;
-				}
-			}
-			y = SW_ROW0 + 4 * rh + 6 + rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_dark_pick = 0;
-				sw_draw();
-				return 1;
-			}
-			y += rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_dark_pick = 1;
-				sw_draw();
-				return 1;
-			}
-			y += rh + 4 + rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_save_pick = 1;
-				sw_draw();
-				return 1;
-			}
-			y += rh;
-			if (e->y >= y && e->y < y + rh) {
-				sw_save_pick = 0;
-				sw_draw();
+		for (i = 0; i < sw_nhits; i++) {
+			struct sw_hit *h = &sw_hits[i];
+			if (e->x >= h->x0 && e->x < h->x1 &&
+			    e->y >= h->y0 && e->y < h->y1) {
+				sw_apply_hit(h->kind, h->val);
 				return 1;
 			}
 		}
-		(void)lx;
-		(void)rx;
 		return 1;
 	case NUG_UP:
 		if (sw_held == 0) {

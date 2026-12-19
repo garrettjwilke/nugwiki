@@ -38,6 +38,7 @@ void prefs_init(struct nugwiki_prefs *p)
 	p->font = 1;
 	p->dark_mode = 0;
 	p->link_click = LINK_CLICK_SINGLE;
+	p->random_new_tab = 0;
 	p->save_tabs = 0;
 	p->toc_open = 0;
 	p->toc_side = TOC_SIDE_LEFT;
@@ -68,6 +69,7 @@ static void clamp(struct nugwiki_prefs *p)
 	p->dark_mode = p->dark_mode ? 1 : 0;
 	if (p->link_click != LINK_CLICK_DOUBLE)
 		p->link_click = LINK_CLICK_SINGLE;
+	p->random_new_tab = p->random_new_tab ? 1 : 0;
 	p->save_tabs = p->save_tabs ? 1 : 0;
 	p->toc_open = p->toc_open ? 1 : 0;
 	if (p->toc_side != TOC_SIDE_RIGHT)
@@ -119,6 +121,8 @@ static void parse_buf(struct nugwiki_prefs *p, char *buf)
 			p->dark_mode = parse_int(line + 10);
 		else if (strncmp(line, "link_click=", 11) == 0)
 			p->link_click = parse_int(line + 11);
+		else if (strncmp(line, "random_new_tab=", 15) == 0)
+			p->random_new_tab = parse_int(line + 15);
 		else if (strncmp(line, "save_tabs=", 10) == 0)
 			p->save_tabs = parse_int(line + 10);
 		else if (strncmp(line, "toc_open=", 9) == 0)
@@ -186,6 +190,7 @@ static int format_prefs(const struct nugwiki_prefs *p, char *buf, int bufsz)
 	w = append_kv(w, buf + bufsz, "font=", c.font);
 	w = append_kv(w, buf + bufsz, "dark_mode=", c.dark_mode);
 	w = append_kv(w, buf + bufsz, "link_click=", c.link_click);
+	w = append_kv(w, buf + bufsz, "random_new_tab=", c.random_new_tab);
 	w = append_kv(w, buf + bufsz, "save_tabs=", c.save_tabs);
 	w = append_kv(w, buf + bufsz, "toc_open=", c.toc_open);
 	w = append_kv(w, buf + bufsz, "toc_side=", c.toc_side);
