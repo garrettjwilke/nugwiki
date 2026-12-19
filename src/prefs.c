@@ -46,6 +46,7 @@ void prefs_init(struct nugwiki_prefs *p)
 	p->art_y = PREFS_POS_AUTO;
 	p->art_w = ART_W_DEF;
 	p->art_h = ART_H_DEF;
+	p->art_max = 0;
 }
 
 static void clamp_pos(int *v)
@@ -79,6 +80,7 @@ static void clamp(struct nugwiki_prefs *p)
 		p->art_w = ART_W_DEF;
 	if (p->art_h < 180 || p->art_h > 480)
 		p->art_h = ART_H_DEF;
+	p->art_max = p->art_max ? 1 : 0;
 }
 
 static int parse_int(const char *s)
@@ -133,6 +135,8 @@ static void parse_buf(struct nugwiki_prefs *p, char *buf)
 			p->art_w = parse_int(line + 6);
 		else if (strncmp(line, "art_h=", 6) == 0)
 			p->art_h = parse_int(line + 6);
+		else if (strncmp(line, "art_max=", 8) == 0)
+			p->art_max = parse_int(line + 8);
 	}
 	clamp(p);
 }
@@ -192,6 +196,7 @@ static int format_prefs(const struct nugwiki_prefs *p, char *buf, int bufsz)
 	}
 	w = append_kv(w, buf + bufsz, "art_w=", c.art_w);
 	w = append_kv(w, buf + bufsz, "art_h=", c.art_h);
+	w = append_kv(w, buf + bufsz, "art_max=", c.art_max);
 	return (int)(w - buf);
 }
 

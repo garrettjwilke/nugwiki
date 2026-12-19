@@ -32,6 +32,7 @@ struct nugwiki_prefs {
 	int toc_side;    /* TOC_SIDE_LEFT or TOC_SIDE_RIGHT */
 	int toc_w;       /* TOC sidebar width in pixels */
 	int art_x, art_y, art_w, art_h;
+	int art_max;     /* 0/1: main window maximized */
 };
 
 void prefs_init(struct nugwiki_prefs *p);

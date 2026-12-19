@@ -145,6 +145,8 @@ struct toc_item {
 static int art_win = -1, bwin = -1, swin = -1;
 static int art_x = NUG_POS_AUTO, art_y = NUG_POS_AUTO;
 static int art_ww = ART_W_DEF, art_wh = ART_H_DEF;
+static int art_norm_w = ART_W_DEF, art_norm_h = ART_H_DEF;
+static int art_max;
 static int geom_dirty;
 static struct toc_item toc_items[TOC_MAX_ITEMS];
 static int toc_open;
@@ -1528,8 +1530,9 @@ static void save_geom_if_dirty(void)
 		return;
 	prefs.art_x = art_x;
 	prefs.art_y = art_y;
-	prefs.art_w = art_ww;
-	prefs.art_h = art_wh;
+	prefs.art_w = art_norm_w;
+	prefs.art_h = art_norm_h;
+	prefs.art_max = art_max ? 1 : 0;
 	prefs.toc_open = toc_open ? 1 : 0;
 	prefs.toc_w = toc_w;
 	prefs_save(&prefs);
@@ -1540,10 +1543,13 @@ static void save_geom_if_dirty(void)
 
 static void ensure_art_window(void)
 {
+	int flags = NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS;
 	if (art_win >= 0)
 		return;
-	art_win = nug_window_at(art_x, art_y, art_ww, art_wh,
-				NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS, "NugWiki");
+	if (art_max)
+		flags |= NUG_MAXIMIZED;
+	art_win = nug_window_at(art_x, art_y, art_norm_w, art_norm_h,
+				flags, "NugWiki");
 	if (art_win >= 0)
 		nug_min_size(art_win, 320, 180);
 }
@@ -3542,8 +3548,9 @@ int main(void)
 	prefs_load(&prefs);
 	art_x = prefs.art_x;
 	art_y = prefs.art_y;
-	art_ww = prefs.art_w;
-	art_wh = prefs.art_h;
+	art_ww = art_norm_w = prefs.art_w;
+	art_wh = art_norm_h = prefs.art_h;
+	art_max = prefs.art_max ? 1 : 0;
 	toc_open = prefs.toc_open ? 1 : 0;
 	toc_w = prefs.toc_w;
 	bm_load(&bms);
@@ -3600,19 +3607,29 @@ int main(void)
 		case NUG_CLOSED:
 			art_win = -1;
 			goto done;
-		case NUG_BOUNDS:
-			if (e.x != art_x || e.y != art_y || e.x1 != art_ww || e.y1 != art_wh) {
-				art_x = prefs.art_x = e.x;
-				art_y = prefs.art_y = e.y;
-				art_ww = prefs.art_w = e.x1;
-				art_wh = prefs.art_h = e.y1;
-				geom_dirty = 1;
+		case NUG_BOUNDS: {
+			int z = e.clicks ? 1 : 0;
+			if (z) {
+				if (!art_max) {
+					art_max = prefs.art_max = 1;
+					geom_dirty = 1;
+				}
+			} else {
+				if (art_max || e.x != art_x || e.y != art_y ||
+				    e.x1 != art_norm_w || e.y1 != art_norm_h) {
+					art_max = prefs.art_max = 0;
+					art_x = prefs.art_x = e.x;
+					art_y = prefs.art_y = e.y;
+					art_norm_w = prefs.art_w = e.x1;
+					art_norm_h = prefs.art_h = e.y1;
+					geom_dirty = 1;
+				}
 			}
 			break;
+		}
 		case NUG_SIZE:
-			art_ww = prefs.art_w = e.x;
-			art_wh = prefs.art_h = e.y;
-			geom_dirty = 1;
+			art_ww = e.x;
+			art_wh = e.y;
 			rewrap_all();
 			draw_article();
 			break;
