@@ -42,8 +42,6 @@ static const struct font_info fonts[4] = {
 enum {
 	M_OPEN = 1,
 	M_BACK,
-	M_SEARCH_TAB,
-	M_BM_TAB,
 	M_BOOKMARK,
 	M_RANDOM,
 	M_FONT0,
@@ -51,6 +49,7 @@ enum {
 	M_FONT2,
 	M_FONT3,
 	M_DARK,
+	M_TOC,
 	M_SETTINGS,
 	M_SPLIT,
 	M_CLOSE_TAB,
@@ -133,8 +132,23 @@ static int home_scroll_pending;
 static int home_scroll_target;
 static long long scroll_due_ms;
 
-static int art_win = -1, bwin = -1, swin = -1;
+#define TOC_MAX_ITEMS 128
+#define TOC_LABEL_MAX 48
+#define TOC_ROW_H     14
+
+struct toc_item {
+	uint32_t off;
+	char label[TOC_LABEL_MAX];
+};
+
+static int art_win = -1, bwin = -1, swin = -1, toc_win = -1;
 static int art_ww = 460, art_wh = 290;
+static int toc_ww = 180, toc_wh = 240;
+static struct toc_item toc_items[TOC_MAX_ITEMS];
+static int toc_n;
+static int toc_top;
+static int toc_sb_drag;
+static int toc_sb_grab;
 static int main_tab = TAB_SEARCH; /* Search vs Bookmarks inside a home tab */
 static int chrome_bot = 15;
 
@@ -170,7 +184,10 @@ static int is_home_tab(int ti);
 static void open_home_tab(void);
 static void handle_key_home(const char *k, int n);
 static void on_click_home(int pi, int x, int y, int clicks);
-static void focus_nav(int subtab);
+static void toc_rebuild(void);
+static void draw_toc(void);
+static void toc_open_win(void);
+static void toc_close_win(void);
 
 /* ---- helpers ---- */
 
@@ -322,8 +339,10 @@ static int scroll_flush_pending(void)
 
 static void scroll_commit_now(void)
 {
-	if (scroll_flush_pending())
+	if (scroll_flush_pending()) {
 		draw_article();
+		draw_toc();
+	}
 }
 
 /* ---- busy popup ---- */
@@ -761,6 +780,9 @@ static void session_capture(struct session_state *s)
 	s->focus = focus_pane;
 	s->pane0 = panes[0].tab;
 	s->pane1 = panes[1].tab;
+	s->toc_open = toc_win >= 0 ? 1 : 0;
+	s->toc_w = toc_ww;
+	s->toc_h = toc_wh;
 	for (i = 0; i < ntabs; i++) {
 		s->tab[i].entry = tabs[i].entry;
 		s->tab[i].scroll_off = tabs[i].scroll_off;
@@ -876,6 +898,8 @@ static int load_pane_tab(int pi, int ti)
 		pn->target_line = 0;
 		pn->scroll_pending = 0;
 		busy_end();
+		if (pi == focus_pane)
+			toc_rebuild();
 		return 0;
 	}
 
@@ -921,6 +945,8 @@ static int load_pane_tab(int pi, int ti)
 	pn->target_line = pn->top_line;
 	pn->scroll_pending = 0;
 	busy_end();
+	if (pi == focus_pane)
+		toc_rebuild();
 	return 0;
 }
 
@@ -1356,33 +1382,13 @@ static int restore_session(void)
 		split_on = 0;
 	update_art_title();
 	draw_article();
+	if (s.toc_w >= 120 && s.toc_h >= 100) {
+		toc_ww = s.toc_w;
+		toc_wh = s.toc_h;
+	}
+	if (s.toc_open)
+		toc_open_win();
 	return 0;
-}
-
-/* Switch to Search or Bookmarks inside a home tab (create one if needed). */
-static void focus_nav(int subtab)
-{
-	int i;
-
-	(void)scroll_flush_pending();
-	main_tab = (subtab == TAB_BOOKMARKS) ? TAB_BOOKMARKS : TAB_SEARCH;
-	sel_match = 0;
-	list_top = 0;
-	if (is_home_tab(fpane()->tab)) {
-		draw_article();
-		return;
-	}
-	for (i = 0; i < ntabs; i++) {
-		if (is_home_tab(i)) {
-			focus_pane = 0;
-			if (split_on && panes[1].tab == i)
-				focus_pane = 1;
-			switch_tab(i);
-			draw_article();
-			return;
-		}
-	}
-	open_home_tab();
 }
 
 /* ---- single window ---- */
@@ -2694,6 +2700,380 @@ static void bookmark_here(void)
 	draw_article();
 }
 
+/* ---- Table of Contents window ---- */
+
+static int toc_rows(void)
+{
+	int h = toc_wh - chrome_bot - MY * 2;
+	int r = h / TOC_ROW_H;
+	return r > 1 ? r : 1;
+}
+
+static void toc_clamp_top(void)
+{
+	int rows = toc_rows();
+	int max_top = toc_n > rows ? toc_n - rows : 0;
+	if (toc_top > max_top)
+		toc_top = max_top;
+	if (toc_top < 0)
+		toc_top = 0;
+}
+
+static int toc_active_index(void)
+{
+	struct art_pane *pn = fpane();
+	uint32_t cur_off;
+	int i, active = 0;
+
+	if (!pn->loaded || toc_n <= 0)
+		return -1;
+	cur_off = layout_offset_for_line(&pn->lay, pane_disp_top(pn));
+	for (i = 0; i < toc_n; i++) {
+		if (toc_items[i].off <= cur_off)
+			active = i;
+		else
+			break;
+	}
+	return active;
+}
+
+static int toc_looks_like_heading(const char *t, const unsigned char *sty,
+				  uint32_t start, uint32_t end)
+{
+	uint32_t k, len;
+	int words = 1, has_alpha = 0;
+	unsigned char first, last;
+
+	while (start < end && t[start] == ' ')
+		start++;
+	while (end > start && t[end - 1] == ' ')
+		end--;
+	len = end - start;
+	if (len < 2 || len > 50)
+		return 0;
+	first = (unsigned char)t[start];
+	last = (unsigned char)t[end - 1];
+	if (!((first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')))
+		return 0;
+	if (last == '.' || last == ',' || last == ';' || last == ':' ||
+	    last == '!' || last == '?' || last == ']' || last == '"' ||
+	    last == ')' || last == '\'')
+		return 0;
+	for (k = start; k < end; k++) {
+		unsigned char c = (unsigned char)t[k];
+		if (sty[k] & STY_LINK)
+			return 0;
+		if (c == '[' || c == ']' || c == '(' || c == ')' || c == '|')
+			return 0;
+		if ((c == '.' || c == ',') && k + 1 < end && t[k + 1] == ' ')
+			return 0;
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+			has_alpha = 1;
+		if (c == ' ' && k > start && t[k - 1] != ' ')
+			words++;
+	}
+	if (!has_alpha || words > 6)
+		return 0;
+	return 1;
+}
+
+static void toc_rebuild(void)
+{
+	struct art_pane *pn = fpane();
+	uint32_t i, len;
+
+	toc_n = 0;
+	toc_top = 0;
+	toc_sb_drag = 0;
+	if (!pn->loaded || !pn->art.text || !pn->art.style || pn->art.len == 0) {
+		if (toc_win >= 0)
+			draw_toc();
+		return;
+	}
+
+	/* First entry jumps to the top (lead section) of the article. */
+	toc_items[0].off = 0;
+	toc_items[0].label[0] = '(';
+	toc_items[0].label[1] = 'T';
+	toc_items[0].label[2] = 'o';
+	toc_items[0].label[3] = 'p';
+	toc_items[0].label[4] = ')';
+	toc_items[0].label[5] = '\0';
+	toc_n = 1;
+
+	len = pn->art.len;
+	i = 0;
+	while (i < len && toc_n < TOC_MAX_ITEMS) {
+		if (pn->art.style[i] & STY_HEADING) {
+			uint32_t start = i;
+			int n = 0;
+			while (i < len && (pn->art.style[i] & STY_HEADING) &&
+			       pn->art.text[i] != CH_PARA) {
+				if (n < TOC_LABEL_MAX - 1)
+					toc_items[toc_n].label[n++] = pn->art.text[i];
+				i++;
+			}
+			while (n > 0 && toc_items[toc_n].label[n - 1] == ' ')
+				n--;
+			if (n > 0) {
+				toc_items[toc_n].label[n] = '\0';
+				toc_items[toc_n].off = start;
+				toc_n++;
+			}
+		} else {
+			i++;
+		}
+	}
+
+	/* Fallback for corpora packed before pack.py preserved '\x01' SOH markers:
+	 * detect standalone short heading paragraphs without links or punctuation. */
+	if (toc_n == 1) {
+		i = 0;
+		while (i < len && toc_n < TOC_MAX_ITEMS) {
+			uint32_t start = i;
+			while (i < len && pn->art.text[i] != CH_PARA)
+				i++;
+			if (start > 0 &&
+			    toc_looks_like_heading(pn->art.text, pn->art.style, start, i)) {
+				uint32_t s = start, e = i;
+				int n = 0;
+				while (s < e && pn->art.text[s] == ' ')
+					s++;
+				while (e > s && pn->art.text[e - 1] == ' ')
+					e--;
+				while (s < e && n < TOC_LABEL_MAX - 1)
+					toc_items[toc_n].label[n++] = pn->art.text[s++];
+				toc_items[toc_n].label[n] = '\0';
+				toc_items[toc_n].off = start;
+				toc_n++;
+			}
+			if (i < len && pn->art.text[i] == CH_PARA)
+				i++;
+		}
+	}
+
+	if (toc_win >= 0)
+		draw_toc();
+}
+
+static void draw_toc(void)
+{
+	int bg, tc, tc_inv, rows, r, y, max_w, active;
+	int y1bar, fh;
+	char foot[32], nbuf[16];
+
+	if (toc_win < 0)
+		return;
+	toc_clamp_top();
+	bg = dark_mode() ? NUG_BLACK : NUG_WHITE;
+	tc = dark_mode() ? NUG_TEXT_WHITE : NUG_TEXT_BLACK;
+	tc_inv = dark_mode() ? NUG_TEXT_BLACK : NUG_TEXT_WHITE;
+	rows = toc_rows();
+	y1bar = toc_wh - chrome_bot;
+	max_w = toc_ww - SBW - MX * 2;
+	if (max_w < 20)
+		max_w = 20;
+
+	nug_fill(toc_win, 0, 0, toc_ww - SBW, y1bar, bg);
+
+	if (toc_n == 0) {
+		const char *msg = "No article open";
+		nug_text(toc_win, MX, MY + 2, NUG_SYSTEM, tc, msg, (int)strlen(msg));
+	} else {
+		active = toc_active_index();
+		for (r = 0; r < rows && toc_top + r < toc_n; r++) {
+			int idx = toc_top + r;
+			const char *s = toc_items[idx].label;
+			int n = (int)strlen(s);
+			y = MY + r * TOC_ROW_H;
+			while (n > 1 && nug_text_w(NUG_SYSTEM, s, n) > max_w)
+				n--;
+			if (idx == active) {
+				nug_fill(toc_win, MX - 2, y,
+					 toc_ww - SBW - MX + 2, y + TOC_ROW_H - 1,
+					 dark_mode() ? NUG_WHITE : NUG_BLACK);
+				nug_text(toc_win, MX, y + 1, NUG_SYSTEM, tc_inv, s, n);
+			} else {
+				nug_text(toc_win, MX, y + 1, NUG_SYSTEM, tc, s, n);
+			}
+		}
+	}
+
+	draw_scrollbar(toc_win, toc_ww, toc_wh, 0, toc_n > 0 ? toc_n : 1, rows, toc_top);
+
+	/* Bottom status strip + grow box */
+	fh = nug_font_h(NUG_MONO);
+	nug_fill(toc_win, 0, y1bar - 1, toc_ww, y1bar, NUG_BLACK);
+	nug_fill(toc_win, 0, y1bar, toc_ww - SBW, toc_wh, NUG_WHITE);
+	foot[0] = '\0';
+	if (toc_n > 1) {
+		fmt_uint(nbuf, (unsigned long)(toc_n - 1));
+		scat(foot, nbuf);
+		scat(foot, toc_n == 2 ? " section" : " sections");
+	} else if (toc_n == 1) {
+		scat(foot, "No sections");
+	}
+	{
+		int maxn = (toc_ww - SBW - 8) / nug_text_w(NUG_MONO, "M", 1);
+		int fn = (int)strlen(foot);
+		if (maxn < 1)
+			maxn = 1;
+		if (fn > maxn)
+			fn = maxn;
+		if (fn > 0)
+			nug_text(toc_win, 4, y1bar + (chrome_bot - fh) / 2,
+				 NUG_MONO, NUG_CELLS, foot, fn);
+	}
+	draw_grow_box(toc_win, toc_ww, toc_wh);
+}
+
+static void toc_jump(int idx)
+{
+	struct art_pane *pn = fpane();
+	int line;
+
+	if (!pn->loaded || idx < 0 || idx >= toc_n)
+		return;
+	(void)scroll_flush_pending();
+	line = layout_line_for_offset(&pn->lay, toc_items[idx].off);
+	pane_scroll_to(focus_pane, line);
+	scroll_commit_now();
+	draw_toc();
+}
+
+static void toc_open_win(void)
+{
+	if (toc_win >= 0) {
+		toc_rebuild();
+		return;
+	}
+	if (toc_ww < 120)
+		toc_ww = 180;
+	if (toc_wh < 100)
+		toc_wh = 240;
+	toc_win = nug_window(toc_ww, toc_wh,
+			     NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS,
+			     "Table of Contents");
+	if (toc_win < 0)
+		return;
+	nug_min_size(toc_win, 120, 100);
+	nug_item_check(M_TOC, 1);
+	toc_rebuild();
+}
+
+static void toc_close_win(void)
+{
+	if (toc_win >= 0)
+		nug_close(toc_win);
+	toc_win = -1;
+	toc_sb_drag = 0;
+	nug_item_check(M_TOC, 0);
+}
+
+static int toc_event(struct nug_event *e)
+{
+	int rows, max_top, y1bar;
+
+	if (toc_win < 0 || e->win != toc_win)
+		return 0;
+	rows = toc_rows();
+	max_top = toc_n > rows ? toc_n - rows : 0;
+	y1bar = toc_wh - chrome_bot;
+
+	switch (e->type) {
+	case NUG_CLOSED:
+		toc_win = -1;
+		toc_sb_drag = 0;
+		nug_item_check(M_TOC, 0);
+		return 1;
+	case NUG_SIZE:
+		toc_ww = e->x;
+		toc_wh = e->y;
+		toc_clamp_top();
+		draw_toc();
+		return 1;
+	case NUG_EXPOSE:
+		draw_toc();
+		return 1;
+	case NUG_DOWN:
+		if (e->y >= y1bar)
+			return 1;
+		if (e->x >= toc_ww - SBW) {
+			int hit = bar_hit(e->y, toc_wh, 0,
+					  toc_n > 0 ? toc_n : 1, rows, toc_top);
+			if (hit == H_UP && toc_top > 0) {
+				toc_top--;
+				draw_toc();
+			} else if (hit == H_DN && toc_top < max_top) {
+				toc_top++;
+				draw_toc();
+			} else if (hit == H_PUP) {
+				toc_top -= rows > 1 ? rows - 1 : 1;
+				toc_clamp_top();
+				draw_toc();
+			} else if (hit == H_PDN) {
+				toc_top += rows > 1 ? rows - 1 : 1;
+				toc_clamp_top();
+				draw_toc();
+			} else if (hit == H_THUMB) {
+				int ty = bar_thumb_y(toc_wh, 0,
+						     toc_n > 0 ? toc_n : 1,
+						     rows, toc_top);
+				toc_sb_drag = 1;
+				toc_sb_grab = (ty >= 0) ? (e->y - ty) : (SBW / 2);
+			}
+			return 1;
+		}
+		if (toc_n > 0 && e->y >= MY) {
+			int idx = toc_top + (e->y - MY) / TOC_ROW_H;
+			if (idx >= 0 && idx < toc_n)
+				toc_jump(idx);
+		}
+		return 1;
+	case NUG_DRAG:
+		if (toc_sb_drag && max_top > 0) {
+			int track = y1bar - 3 * SBW;
+			if (track > 0) {
+				long num = (long)(e->y - toc_sb_grab - SBW) * max_top;
+				int pos = (int)(num / track);
+				if (pos < 0)
+					pos = 0;
+				if (pos > max_top)
+					pos = max_top;
+				if (pos != toc_top) {
+					toc_top = pos;
+					draw_toc();
+				}
+			}
+		}
+		return 1;
+	case NUG_UP:
+		toc_sb_drag = 0;
+		return 1;
+	case NUG_KEY:
+		if (e->n >= 3 && e->key[0] == 27 && e->key[1] == '[') {
+			if (e->key[2] == 'A' && toc_top > 0) {
+				toc_top--;
+				draw_toc();
+			} else if (e->key[2] == 'B' && toc_top < max_top) {
+				toc_top++;
+				draw_toc();
+			} else if (e->key[2] == '5') {
+				toc_top -= rows > 1 ? rows - 1 : 1;
+				toc_clamp_top();
+				draw_toc();
+			} else if (e->key[2] == '6') {
+				toc_top += rows > 1 ? rows - 1 : 1;
+				toc_clamp_top();
+				draw_toc();
+			}
+		}
+		return 1;
+	default:
+		return 1;
+	}
+}
+
 static void setup_menus(void)
 {
 	int m_go, m_view;
@@ -2702,9 +3082,6 @@ static void setup_menus(void)
 	nug_item(NUG_FILE, "-", 0, 0);
 
 	m_go = nug_menu("Go");
-	nug_item(m_go, "Search Tab", M_SEARCH_TAB, 'S');
-	nug_item(m_go, "Bookmarks Tab", M_BM_TAB, 0);
-	nug_item(m_go, "-", 0, 0);
 	nug_item(m_go, "New Tab", M_NEW_TAB, 'T');
 	nug_item(m_go, "Random Article", M_RANDOM, 'R');
 	nug_item(m_go, "Back", M_BACK, 'B');
@@ -2721,6 +3098,8 @@ static void setup_menus(void)
 	 * nug_item(m_view, "Split View", M_SPLIT, 0);
 	 */
 	nug_item(m_view, "Dark Mode", M_DARK, 0);
+	nug_item(m_view, "-", 0, 0);
+	nug_item(m_view, "Table of Contents", M_TOC, 'I');
 
 	nug_about(
 		"NugWiki\n"
@@ -2760,12 +3139,6 @@ static void on_menu(int id)
 	case M_OPEN:
 		menu_open_corpus();
 		break;
-	case M_SEARCH_TAB:
-		focus_nav(TAB_SEARCH);
-		break;
-	case M_BM_TAB:
-		focus_nav(TAB_BOOKMARKS);
-		break;
 	case M_BACK:
 		go_back();
 		break;
@@ -2798,6 +3171,13 @@ static void on_menu(int id)
 		prefs.dark_mode = !prefs.dark_mode;
 		prefs_save(&prefs);
 		draw_article();
+		draw_toc();
+		break;
+	case M_TOC:
+		if (toc_win >= 0)
+			toc_close_win();
+		else
+			toc_open_win();
 		break;
 	case M_SETTINGS:
 		settings_open();
@@ -2861,6 +3241,8 @@ int main(void)
 		}
 		if (settings_event(&e))
 			continue;
+		if (toc_event(&e))
+			continue;
 		if (art_win < 0 || e.win != art_win)
 			continue;
 		switch (e.type) {
@@ -2896,6 +3278,7 @@ done:
 	(void)scroll_flush_pending();
 	maybe_save_session();
 	busy_end();
+	toc_close_win();
 	settings_close();
 	if (art_win >= 0)
 		nug_close(art_win);

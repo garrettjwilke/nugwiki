@@ -104,6 +104,8 @@ def to_ascii(s: str) -> str:
             out.append(ch)
         elif o in _TRANSLIT:
             out.append(_TRANSLIT[o])
+        elif o == 1:
+            out.append(ch)
         elif o == 9:
             out.append(" ")
         elif o == 10 or o == 13:

@@ -78,6 +78,12 @@ static int parse_buf(struct session_state *s, char *buf)
 			parse_int(line + 6, &s->pane0);
 		else if (strncmp(line, "pane1=", 6) == 0)
 			parse_int(line + 6, &s->pane1);
+		else if (strncmp(line, "toc_open=", 9) == 0)
+			parse_int(line + 9, &s->toc_open);
+		else if (strncmp(line, "toc_w=", 6) == 0)
+			parse_int(line + 6, &s->toc_w);
+		else if (strncmp(line, "toc_h=", 6) == 0)
+			parse_int(line + 6, &s->toc_h);
 		else if (line[0] == 'e' && line[1] >= '0' && line[1] <= '7' &&
 			 line[2] == '=') {
 			ti = line[1] - '0';
@@ -123,6 +129,11 @@ static int parse_buf(struct session_state *s, char *buf)
 	if (s->div_pct > 80)
 		s->div_pct = 80;
 	s->split = s->split ? 1 : 0;
+	s->toc_open = s->toc_open ? 1 : 0;
+	if (s->toc_w < 120 || s->toc_w > 640)
+		s->toc_w = 0;
+	if (s->toc_h < 100 || s->toc_h > 480)
+		s->toc_h = 0;
 	if (s->focus != 1)
 		s->focus = 0;
 	if (s->ntabs > SESSION_TAB_MAX)
@@ -267,6 +278,14 @@ static int format_session(const struct session_state *s, char *buf, int bufsz)
 	w = put_int(w, end, s->pane0);
 	w = put_str(w, end, "\npane1=");
 	w = put_int(w, end, s->pane1);
+	w = put_str(w, end, "\ntoc_open=");
+	w = put_int(w, end, s->toc_open ? 1 : 0);
+	if (s->toc_w >= 120 && s->toc_h >= 100) {
+		w = put_str(w, end, "\ntoc_w=");
+		w = put_int(w, end, s->toc_w);
+		w = put_str(w, end, "\ntoc_h=");
+		w = put_int(w, end, s->toc_h);
+	}
 	w = put_str(w, end, "\n");
 	for (i = 0; i < s->ntabs && i < SESSION_TAB_MAX; i++) {
 		w = put_str(w, end, "e");

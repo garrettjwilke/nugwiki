@@ -22,6 +22,9 @@ struct session_state {
 	int focus;     /* 0 or 1 */
 	int pane0;     /* tab index, or -1 */
 	int pane1;     /* tab index, or -1 */
+	int toc_open;  /* 0 or 1 */
+	int toc_w;     /* saved TOC window width, or 0 for default */
+	int toc_h;     /* saved TOC window height, or 0 for default */
 };
 
 void session_clear(struct session_state *s);
