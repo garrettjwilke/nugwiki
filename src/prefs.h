@@ -13,6 +13,9 @@
 
 #define TOC_SIDE_LEFT  0
 #define TOC_SIDE_RIGHT 1
+#define TOC_W_MIN      56
+#define TOC_W_MAX      320
+#define TOC_W_DEF      136
 
 #define PREFS_POS_AUTO (-32768)
 #define ART_W_DEF 460
@@ -27,6 +30,7 @@ struct nugwiki_prefs {
 	int save_tabs;   /* 0/1: persist article tabs on quit */
 	int toc_open;    /* 0/1: TOC sidebar expanded */
 	int toc_side;    /* TOC_SIDE_LEFT or TOC_SIDE_RIGHT */
+	int toc_w;       /* TOC sidebar width in pixels */
 	int art_x, art_y, art_w, art_h;
 };
 

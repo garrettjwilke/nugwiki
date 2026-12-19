@@ -41,6 +41,7 @@ void prefs_init(struct nugwiki_prefs *p)
 	p->save_tabs = 0;
 	p->toc_open = 0;
 	p->toc_side = TOC_SIDE_LEFT;
+	p->toc_w = TOC_W_DEF;
 	p->art_x = PREFS_POS_AUTO;
 	p->art_y = PREFS_POS_AUTO;
 	p->art_w = ART_W_DEF;
@@ -70,6 +71,8 @@ static void clamp(struct nugwiki_prefs *p)
 	p->toc_open = p->toc_open ? 1 : 0;
 	if (p->toc_side != TOC_SIDE_RIGHT)
 		p->toc_side = TOC_SIDE_LEFT;
+	if (p->toc_w < TOC_W_MIN || p->toc_w > TOC_W_MAX)
+		p->toc_w = TOC_W_DEF;
 	clamp_pos(&p->art_x);
 	clamp_pos(&p->art_y);
 	if (p->art_w < 320 || p->art_w > 720)
@@ -120,6 +123,8 @@ static void parse_buf(struct nugwiki_prefs *p, char *buf)
 			p->toc_open = parse_int(line + 9);
 		else if (strncmp(line, "toc_side=", 9) == 0)
 			p->toc_side = parse_int(line + 9);
+		else if (strncmp(line, "toc_w=", 6) == 0)
+			p->toc_w = parse_int(line + 6);
 		else if (strncmp(line, "art_x=", 6) == 0)
 			p->art_x = parse_int(line + 6);
 		else if (strncmp(line, "art_y=", 6) == 0)
@@ -180,6 +185,7 @@ static int format_prefs(const struct nugwiki_prefs *p, char *buf, int bufsz)
 	w = append_kv(w, buf + bufsz, "save_tabs=", c.save_tabs);
 	w = append_kv(w, buf + bufsz, "toc_open=", c.toc_open);
 	w = append_kv(w, buf + bufsz, "toc_side=", c.toc_side);
+	w = append_kv(w, buf + bufsz, "toc_w=", c.toc_w);
 	if (c.art_x != PREFS_POS_AUTO && c.art_y != PREFS_POS_AUTO) {
 		w = append_kv(w, buf + bufsz, "art_x=", c.art_x);
 		w = append_kv(w, buf + bufsz, "art_y=", c.art_y);
