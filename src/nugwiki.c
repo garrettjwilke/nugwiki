@@ -1722,6 +1722,45 @@ static void draw_scrollbar_for_pane(int pi)
 		       pane_disp_top(pn));
 }
 
+/* Redraw only the search prompt line; plus the result list/scrollbar when a
+ * previous search is cleared.  Avoids a full-window repaint on every key. */
+static void redraw_home_query(int pi, int was_searched)
+{
+	int x0, y0, x1, y1;
+	char prompt[96];
+	int tc = dark_mode() ? NUG_TEXT_WHITE : NUG_TEXT_BLACK;
+
+	if (art_win < 0)
+		return;
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	prompt[0] = '\0';
+	scat(prompt, "Search: ");
+	scat(prompt, query);
+	if (pi == focus_pane)
+		scat(prompt, "_");
+	nug_fill(art_win, x0, y0 + TAB_H, x1 - SBW, y0 + TAB_H + ROW_H + 4,
+		 NUG_GRAY);
+	nug_text(art_win, x0 + MX, y0 + TAB_H + 4, NUG_SYSTEM, NUG_TEXT_BLACK,
+		 prompt, (int)strlen(prompt));
+	if (was_searched) {
+		int ly0 = y0 + TAB_H + ROW_H + 4;
+
+		nug_fill(art_win, x0, ly0, x1 - SBW, y1,
+			 dark_mode() ? NUG_BLACK : NUG_WHITE);
+		if (!searched && query_len == 0) {
+			nug_text(art_win, x0 + MX, y0 + TAB_H + ROW_H + 12,
+				 NUG_SYSTEM, tc,
+				 "Type a title, then press Return.", 32);
+		}
+		draw_scrollbar_for_pane(pi);
+		if (pi == focus_pane)
+			nug_frame(art_win, x0, y0, x1, y1);
+		update_status_text();
+		draw_status_bar(art_win, art_ww, art_wh);
+	}
+	nug_show();
+}
+
 static void draw_home_pane(int pi)
 {
 	int x0, y0, x1, y1, i, y, rows, nitems, tw1, tw2, x, vis;
@@ -2740,27 +2779,37 @@ static void handle_key_home(const char *k, int n)
 	if (main_tab != TAB_SEARCH)
 		return;
 	if (k[0] == 8 || k[0] == 127) {
+		int was_searched = searched;
+
 		if (query_len > 0) {
 			query_len--;
 			query[query_len] = '\0';
 			searched = 0;
 			nmatch = 0;
 			last_search_q[0] = '\0';
+			redraw_home_query(focus_pane, was_searched);
 		}
-		draw_article();
 		return;
 	}
-	for (i = 0; i < n; i++) {
-		char c = k[i];
-		if (c >= 32 && c < 127 && query_len < (int)sizeof(query) - 1) {
-			query[query_len++] = c;
-			query[query_len] = '\0';
-			searched = 0;
-			nmatch = 0;
-			last_search_q[0] = '\0';
+	{
+		int was_searched = searched;
+		int changed = 0;
+
+		for (i = 0; i < n; i++) {
+			char c = k[i];
+			if (c >= 32 && c < 127 &&
+			    query_len < (int)sizeof(query) - 1) {
+				query[query_len++] = c;
+				query[query_len] = '\0';
+				searched = 0;
+				nmatch = 0;
+				last_search_q[0] = '\0';
+				changed = 1;
+			}
 		}
+		if (changed)
+			redraw_home_query(focus_pane, was_searched);
 	}
-	draw_article();
 }
 
 static void on_click_art(int x, int y, int clicks)
