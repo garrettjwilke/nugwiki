@@ -70,7 +70,9 @@ struct wiki_game {
 	int target_entry;
 	char start_title[WIKI_TITLE_MAX];
 	char target_title[WIKI_TITLE_MAX];
-	long long start_ms;
+	long long elapsed_ms;
+	long long run_start_ms;
+	int timer_running;
 	int elapsed_sec;
 	int shown_sec;
 	int clicks;
@@ -1429,6 +1431,39 @@ static void game_format_time(int sec, char *out)
 	scat(out, nbuf);
 }
 
+static void game_timer_start(void)
+{
+	if (!game.active || game.finished || game.timer_running)
+		return;
+	game.run_start_ms = now_ms();
+	game.timer_running = 1;
+}
+
+static void game_timer_pause(void)
+{
+	long long now;
+
+	if (!game.timer_running)
+		return;
+	now = now_ms();
+	game.elapsed_ms += now - game.run_start_ms;
+	if (game.elapsed_ms < 0)
+		game.elapsed_ms = 0;
+	game.timer_running = 0;
+}
+
+static long long game_elapsed_ms(void)
+{
+	long long ms = game.elapsed_ms;
+
+	if (game.timer_running) {
+		long long now = now_ms();
+		if (now > game.run_start_ms)
+			ms += now - game.run_start_ms;
+	}
+	return ms;
+}
+
 static void game_record_click(const char *title)
 {
 	int i;
@@ -1536,13 +1571,20 @@ static int start_game_round(int se, int te, const char *st, const char *tt)
 	game.target_entry = te;
 	game_copy_str(game.start_title, st);
 	game_copy_str(game.target_title, tt);
-	game.start_ms = now_ms();
+	game.elapsed_ms = 0;
+	game.run_start_ms = 0;
+	game.timer_running = 0;
 	game.elapsed_sec = 0;
 	game.shown_sec = 0;
 	game.clicks = 0;
 	game.path_n = 0;
 	game_update_menus();
-	return open_entry(se, 0, 0);
+	{
+		int r = open_entry(se, 0, 0);
+		if (r == 0)
+			game_timer_start();
+		return r;
+	}
 }
 
 static void game_draw_button(int win, int x, int y, const char *lab, int primary)
@@ -2210,7 +2252,8 @@ static void game_finish(void)
 	if (!game.active || game.finished)
 		return;
 	game.finished = 1;
-	game.elapsed_sec = (int)((now_ms() - game.start_ms) / 1000);
+	game_timer_pause();
+	game.elapsed_sec = (int)(game_elapsed_ms() / 1000);
 	if (game.elapsed_sec < 0)
 		game.elapsed_sec = 0;
 	game_show_stats_modal();
@@ -2238,7 +2281,7 @@ static void game_redraw_clock(void)
 
 	if (!game.active || game.finished || art_win < 0)
 		return;
-	sec = (int)((now_ms() - game.start_ms) / 1000);
+	sec = (int)(game_elapsed_ms() / 1000);
 	if (sec < 0)
 		sec = 0;
 	if (sec == game.shown_sec)
@@ -3076,7 +3119,7 @@ static void update_status_text(void)
 	if (game.active) {
 		char tbuf[16];
 		int sec = game.finished ? game.elapsed_sec :
-			(int)((now_ms() - game.start_ms) / 1000);
+			(int)(game_elapsed_ms() / 1000);
 		if (sec < 0)
 			sec = 0;
 		game_format_time(sec, tbuf);
@@ -4068,11 +4111,15 @@ static void on_click_art(int x, int y, int clicks)
 			return;
 		if (wiki_link_title(&pn->art, li, tbuf, sizeof(tbuf)) < 0)
 			return;
+		if (game.active)
+			game_timer_pause();
 		busy_show("Loading article: ", tbuf);
 		if (game.active) {
 			game.pending_click = 1;
 			open_title(tbuf, 0, 0);
 			game.pending_click = 0;
+			if (game.active && !game.finished)
+				game_timer_start();
 		} else if (nug_mods() &
 			   (NUG_MOD_CMD | NUG_MOD_LOPTION | NUG_MOD_ROPTION)) {
 			open_title(tbuf, 0, 1);
@@ -4767,8 +4814,9 @@ int main(void)
 			long long rem = scroll_due_ms - now_ms();
 			tmo = rem > 0 ? (int)rem : 0;
 		}
-		if (game.active && !game.finished && art_win >= 0) {
-			long long elapsed = now_ms() - game.start_ms;
+		if (game.active && !game.finished && game.timer_running &&
+		    art_win >= 0) {
+			long long elapsed = game_elapsed_ms();
 			long long rem = 1000 - (elapsed % 1000);
 			if (rem < 1)
 				rem = 1;
