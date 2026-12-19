@@ -147,6 +147,9 @@ static int art_x = NUG_POS_AUTO, art_y = NUG_POS_AUTO;
 static int art_ww = ART_W_DEF, art_wh = ART_H_DEF;
 static int art_norm_w = ART_W_DEF, art_norm_h = ART_H_DEF;
 static int art_max;
+static int art_drawn;
+static int art_got_bounds;
+static int art_need_draw;
 static int geom_dirty;
 static struct toc_item toc_items[TOC_MAX_ITEMS];
 static int toc_open;
@@ -1504,6 +1507,11 @@ static int restore_session(void)
 	panes[1].tab = (s.pane1 >= 0 && s.pane1 < ntabs) ? s.pane1 : -1;
 	if (panes[1].tab == panes[0].tab)
 		panes[1].tab = -1;
+	if (s.toc_open != toc_open) {
+		toc_open = s.toc_open ? 1 : 0;
+		prefs.toc_open = toc_open;
+		nug_item_check(M_TOC, toc_open);
+	}
 	ensure_art_window();
 	if (load_pane_tab(0, panes[0].tab) != 0) {
 		ntabs = 0;
@@ -1513,14 +1521,8 @@ static int restore_session(void)
 		load_pane_tab(1, panes[1].tab);
 	else
 		split_on = 0;
-	if (s.toc_open != toc_open) {
-		toc_open = s.toc_open ? 1 : 0;
-		prefs.toc_open = toc_open;
-		nug_item_check(M_TOC, toc_open);
-		rewrap_all();
-	}
 	update_art_title();
-	draw_article();
+	art_need_draw = 1;
 	return 0;
 }
 
@@ -2023,6 +2025,8 @@ static void draw_article(void)
 {
 	if (art_win < 0)
 		return;
+	art_drawn = 1;
+	art_need_draw = 0;
 	art_recompute();
 	nug_fill(art_win, 0, 0, art_ww, art_wh, dark_mode() ? NUG_BLACK : NUG_WHITE);
 	draw_art_tab_strip();
@@ -3205,7 +3209,7 @@ static void toc_rebuild(void)
 	toc_pin_line = -1;
 	toc_sb_drag = 0;
 	if (!pn->loaded || !pn->art.text || !pn->art.style || pn->art.len == 0) {
-		if (toc_open)
+		if (toc_open && art_drawn)
 			draw_toc();
 		return;
 	}
@@ -3271,7 +3275,7 @@ static void toc_rebuild(void)
 		}
 	}
 
-	if (toc_open)
+	if (toc_open && art_drawn)
 		draw_toc();
 }
 
@@ -3569,17 +3573,19 @@ int main(void)
 
 	try_open_default_corpus();
 	if (pack_open && restore_session() == 0) {
-		/* session restored */
+		/* session restored; draw once after initial bounds/size arrive */
 	} else {
 		open_home_tab();
 		if (prefs.start_tab == TAB_BOOKMARKS)
 			main_tab = TAB_BOOKMARKS;
-		draw_article();
+		art_need_draw = 1;
 	}
 
 	for (;;) {
 		int r, tmo = -1;
 
+		if (art_need_draw && art_got_bounds && !nug_queued())
+			draw_article();
 		if (scroll_any_pending() && sb_drag_pane < 0) {
 			long long rem = scroll_due_ms - now_ms();
 			tmo = rem > 0 ? (int)rem : 0;
@@ -3609,6 +3615,8 @@ int main(void)
 			goto done;
 		case NUG_BOUNDS: {
 			int z = e.clicks ? 1 : 0;
+			int size_changed = (e.x1 != art_ww || e.y1 != art_wh);
+			art_got_bounds = 1;
 			if (z) {
 				if (!art_max) {
 					art_max = prefs.art_max = 1;
@@ -3625,18 +3633,33 @@ int main(void)
 					geom_dirty = 1;
 				}
 			}
+			if (size_changed) {
+				art_ww = e.x1;
+				art_wh = e.y1;
+				rewrap_all();
+				art_need_draw = 1;
+			}
 			break;
 		}
 		case NUG_SIZE:
-			art_ww = e.x;
-			art_wh = e.y;
-			rewrap_all();
-			draw_article();
+			art_got_bounds = 1;
+			if (e.x != art_ww || e.y != art_wh) {
+				art_ww = e.x;
+				art_wh = e.y;
+				rewrap_all();
+				art_need_draw = 1;
+			} else if (!art_drawn) {
+				art_need_draw = 1;
+			}
 			break;
 		case NUG_EXPOSE:
-			nug_clip(art_win, e.x, e.y, e.x1, e.y1);
-			draw_article();
-			nug_clip_off();
+			if (!art_drawn || art_need_draw) {
+				art_need_draw = 1;
+			} else {
+				nug_clip(art_win, e.x, e.y, e.x1, e.y1);
+				draw_article();
+				nug_clip_off();
+			}
 			break;
 		case NUG_KEY:
 			handle_key_art(e.key, e.n);
