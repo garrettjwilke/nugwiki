@@ -11,11 +11,12 @@
 #define LINK_CLICK_SINGLE 0
 #define LINK_CLICK_DOUBLE 1
 
+#define TOC_SIDE_LEFT  0
+#define TOC_SIDE_RIGHT 1
+
 #define PREFS_POS_AUTO (-32768)
 #define ART_W_DEF 460
 #define ART_H_DEF 290
-#define TOC_W_DEF 180
-#define TOC_H_DEF 240
 
 struct nugwiki_prefs {
 	int scroll_lines;
@@ -24,8 +25,9 @@ struct nugwiki_prefs {
 	int dark_mode;
 	int link_click;  /* LINK_CLICK_SINGLE or LINK_CLICK_DOUBLE */
 	int save_tabs;   /* 0/1: persist article tabs on quit */
+	int toc_open;    /* 0/1: TOC sidebar expanded */
+	int toc_side;    /* TOC_SIDE_LEFT or TOC_SIDE_RIGHT */
 	int art_x, art_y, art_w, art_h;
-	int toc_x, toc_y, toc_w, toc_h;
 };
 
 void prefs_init(struct nugwiki_prefs *p);

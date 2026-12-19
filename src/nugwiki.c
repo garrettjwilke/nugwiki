@@ -80,7 +80,7 @@ enum { H_NONE, H_UP, H_DN, H_PUP, H_PDN, H_THUMB };
 #define ART_TAB_MAX SESSION_TAB_MAX
 
 #define SW_W       460
-#define SW_H       268
+#define SW_H       318
 #define SW_ROW0    26
 #define SW_LEFT_X  14
 #define SW_RIGHT_X 242
@@ -89,7 +89,7 @@ enum { H_NONE, H_UP, H_DN, H_PUP, H_PDN, H_THUMB };
 #define SW_BTN_H   20
 #define SW_CANCEL_X  150
 #define SW_OK_X      238
-#define SW_BTN_Y     236
+#define SW_BTN_Y     286
 #define PTR_MAX    48
 
 struct art_tab {
@@ -135,19 +135,20 @@ static long long scroll_due_ms;
 #define TOC_MAX_ITEMS 128
 #define TOC_LABEL_MAX 48
 #define TOC_ROW_H     14
+#define TOC_BTN_W     14
+#define TOC_SIDEBAR_W 136
 
 struct toc_item {
 	uint32_t off;
 	char label[TOC_LABEL_MAX];
 };
 
-static int art_win = -1, bwin = -1, swin = -1, toc_win = -1;
+static int art_win = -1, bwin = -1, swin = -1;
 static int art_x = NUG_POS_AUTO, art_y = NUG_POS_AUTO;
 static int art_ww = ART_W_DEF, art_wh = ART_H_DEF;
-static int toc_x = NUG_POS_AUTO, toc_y = NUG_POS_AUTO;
-static int toc_ww = TOC_W_DEF, toc_wh = TOC_H_DEF;
 static int geom_dirty;
 static struct toc_item toc_items[TOC_MAX_ITEMS];
+static int toc_open;
 static int toc_n;
 static int toc_top;
 static int toc_pin = -1;
@@ -177,6 +178,7 @@ static int sw_link_pick;
 static int sw_font_pick;
 static int sw_dark_pick;
 static int sw_save_pick;
+static int sw_toc_side_pick;
 static int sw_held = -1;
 static const int sw_scroll_opts[] = { 6, 8, 10, 12 };
 
@@ -189,10 +191,13 @@ static int is_home_tab(int ti);
 static void open_home_tab(void);
 static void handle_key_home(const char *k, int n);
 static void on_click_home(int pi, int x, int y, int clicks);
+static int toc_rows(void);
+static void toc_clamp_top(void);
 static void toc_rebuild(void);
+static void toc_jump(int idx);
+static void draw_toc_sidebar(void);
 static void draw_toc(void);
-static void toc_open_win(void);
-static void toc_close_win(void);
+static void toc_set_open(int open);
 
 /* ---- helpers ---- */
 
@@ -374,13 +379,13 @@ static void scroll_commit_now(void)
 	if (!any) {
 		draw_article();
 	} else {
+		if (toc_open)
+			draw_toc_sidebar();
 		update_status_text();
 		draw_status_bar(art_win, art_ww, art_wh);
 		update_art_pointers();
 		nug_show();
 	}
-	if (toc_win >= 0)
-		draw_toc();
 }
 
 /* ---- busy popup ---- */
@@ -753,36 +758,82 @@ static int content_top(void)
 	return ntabs > 0 ? ART_TAB_H : 0;
 }
 
+static int toc_sidebar_w(void)
+{
+	int w;
+	if (!toc_open)
+		return 0;
+	w = TOC_SIDEBAR_W;
+	if (w > art_ww / 3)
+		w = art_ww / 3;
+	if (w < 88)
+		w = 88;
+	if (art_ww - w - TOC_BTN_W < 120) {
+		w = art_ww - TOC_BTN_W - 120;
+		if (w < 0)
+			w = 0;
+	}
+	return w;
+}
+
+static void toc_layout_rects(int *sb_x0, int *sb_x1, int *btn_x0, int *btn_x1,
+			     int *art_x0, int *art_x1)
+{
+	int sw = toc_sidebar_w();
+	if (prefs.toc_side == TOC_SIDE_RIGHT) {
+		*art_x0 = 0;
+		*btn_x0 = art_ww - sw - TOC_BTN_W;
+		if (*btn_x0 < 0)
+			*btn_x0 = 0;
+		*btn_x1 = *btn_x0 + TOC_BTN_W;
+		*art_x1 = *btn_x0;
+		*sb_x0 = *btn_x1;
+		*sb_x1 = art_ww;
+	} else {
+		*sb_x0 = 0;
+		*sb_x1 = sw;
+		*btn_x0 = sw;
+		*btn_x1 = sw + TOC_BTN_W;
+		*art_x0 = *btn_x1;
+		*art_x1 = art_ww;
+	}
+}
+
 static int split_x(void)
 {
-	int left = (art_ww * div_pct) / 100;
-	if (left < PANE_MIN)
-		left = PANE_MIN;
-	if (left > art_ww - PANE_MIN - DIV_W)
-		left = art_ww - PANE_MIN - DIV_W;
-	if (left < 40)
-		left = art_ww / 2;
+	int sb0, sb1, b0, b1, ax0, ax1, aw, left;
+	toc_layout_rects(&sb0, &sb1, &b0, &b1, &ax0, &ax1);
+	aw = ax1 - ax0;
+	left = ax0 + (aw * div_pct) / 100;
+	if (left < ax0 + PANE_MIN)
+		left = ax0 + PANE_MIN;
+	if (left > ax1 - PANE_MIN - DIV_W)
+		left = ax1 - PANE_MIN - DIV_W;
+	if (left < ax0 + 40)
+		left = ax0 + aw / 2;
 	return left;
 }
 
 static void pane_rect(int pi, int *x0, int *y0, int *x1, int *y1)
 {
+	int sb0, sb1, b0, b1, ax0, ax1;
 	int top = content_top();
+	toc_layout_rects(&sb0, &sb1, &b0, &b1, &ax0, &ax1);
 	*y0 = top;
 	*y1 = art_wh - chrome_bot;
 	if (!split_on) {
-		*x0 = 0;
-		*x1 = art_ww;
+		*x0 = ax0;
+		*x1 = ax1;
 		return;
 	}
 	{
 		int mid = split_x();
 		if (pi == 0) {
-			*x0 = 0;
+			*x0 = ax0;
 			*x1 = mid;
 		} else {
 			*x0 = mid + DIV_W;
-			*x1 = art_ww;
+			*x1 = ax1;
 		}
 	}
 }
@@ -835,7 +886,7 @@ static void session_capture(struct session_state *s)
 	s->focus = focus_pane;
 	s->pane0 = panes[0].tab;
 	s->pane1 = panes[1].tab;
-	s->toc_open = toc_win >= 0 ? 1 : 0;
+	s->toc_open = toc_open ? 1 : 0;
 	for (i = 0; i < ntabs; i++) {
 		s->tab[i].entry = tabs[i].entry;
 		s->tab[i].scroll_off = tabs[i].scroll_off;
@@ -1433,10 +1484,14 @@ static int restore_session(void)
 		load_pane_tab(1, panes[1].tab);
 	else
 		split_on = 0;
+	if (s.toc_open != toc_open) {
+		toc_open = s.toc_open ? 1 : 0;
+		prefs.toc_open = toc_open;
+		nug_item_check(M_TOC, toc_open);
+		rewrap_all();
+	}
 	update_art_title();
 	draw_article();
-	if (s.toc_open)
-		toc_open_win();
 	return 0;
 }
 
@@ -1448,10 +1503,7 @@ static void save_geom_if_dirty(void)
 	prefs.art_y = art_y;
 	prefs.art_w = art_ww;
 	prefs.art_h = art_wh;
-	prefs.toc_x = toc_x;
-	prefs.toc_y = toc_y;
-	prefs.toc_w = toc_ww;
-	prefs.toc_h = toc_wh;
+	prefs.toc_open = toc_open ? 1 : 0;
 	prefs_save(&prefs);
 	geom_dirty = 0;
 }
@@ -1922,6 +1974,7 @@ static void draw_article(void)
 	art_recompute();
 	nug_fill(art_win, 0, 0, art_ww, art_wh, dark_mode() ? NUG_BLACK : NUG_WHITE);
 	draw_art_tab_strip();
+	draw_toc_sidebar();
 	draw_pane_content(0);
 	if (split_on) {
 		int mid = split_x();
@@ -2196,6 +2249,13 @@ static void sw_draw(void)
 	y += rh;
 	sw_radio(lx, y, sw_link_pick == LINK_CLICK_DOUBLE, "Double click");
 
+	y += rh + 4;
+	sw_heading(lx, y, "TOC sidebar");
+	y += rh;
+	sw_radio(lx, y, sw_toc_side_pick == TOC_SIDE_LEFT, "Left");
+	y += rh;
+	sw_radio(lx, y, sw_toc_side_pick == TOC_SIDE_RIGHT, "Right");
+
 	sw_heading(rx, 8, "Font");
 	y = SW_ROW0;
 	for (i = 0; i < 4; i++)
@@ -2241,6 +2301,7 @@ static void settings_open(void)
 	sw_font_pick = prefs.font;
 	sw_dark_pick = prefs.dark_mode;
 	sw_save_pick = prefs.save_tabs ? 1 : 0;
+	sw_toc_side_pick = prefs.toc_side;
 	sw_held = -1;
 	swin = nug_window(SW_W, SW_H, NUG_REDRAWS, "NugWiki Settings");
 	if (swin < 0) {
@@ -2254,6 +2315,7 @@ static void settings_open(void)
 static void settings_apply(void)
 {
 	int font_changed = (prefs.font != sw_font_pick);
+	int side_changed = (prefs.toc_side != sw_toc_side_pick);
 	(void)scroll_flush_pending();
 	prefs.scroll_lines = sw_scroll_pick;
 	prefs.start_tab = sw_start_pick;
@@ -2261,6 +2323,7 @@ static void settings_apply(void)
 	prefs.font = sw_font_pick;
 	prefs.dark_mode = sw_dark_pick;
 	prefs.save_tabs = sw_save_pick ? 1 : 0;
+	prefs.toc_side = sw_toc_side_pick;
 	if (prefs_save(&prefs) < 0) {
 		set_status("Couldn't save settings");
 	} else if (!prefs.save_tabs) {
@@ -2271,7 +2334,7 @@ static void settings_apply(void)
 		set_status("Settings saved");
 	}
 	settings_close();
-	if (font_changed)
+	if (font_changed || side_changed)
 		rewrap_all();
 	draw_article();
 }
@@ -2330,6 +2393,18 @@ static int settings_event(struct nug_event *e)
 			y += rh;
 			if (e->y >= y && e->y < y + rh) {
 				sw_link_pick = LINK_CLICK_DOUBLE;
+				sw_draw();
+				return 1;
+			}
+			y += rh + 4 + rh;
+			if (e->y >= y && e->y < y + rh) {
+				sw_toc_side_pick = TOC_SIDE_LEFT;
+				sw_draw();
+				return 1;
+			}
+			y += rh;
+			if (e->y >= y && e->y < y + rh) {
+				sw_toc_side_pick = TOC_SIDE_RIGHT;
 				sw_draw();
 				return 1;
 			}
@@ -2663,6 +2738,55 @@ static void on_click_art(int x, int y, int clicks)
 		return;
 	}
 
+	{
+		int sb0, sb1, b0, b1, ax0, ax1;
+		int top = content_top();
+		toc_layout_rects(&sb0, &sb1, &b0, &b1, &ax0, &ax1);
+		if (x >= b0 && x < b1) {
+			if (scroll_any_pending())
+				scroll_commit_now();
+			toc_set_open(!toc_open);
+			return;
+		}
+		if (toc_open && x >= sb0 && x < sb1) {
+			int rows = toc_rows();
+			int max_top = toc_n > rows ? toc_n - rows : 0;
+			if (x >= sb1 - SBW) {
+				int hit = bar_hit(y, art_wh, top,
+						  toc_n > 0 ? toc_n : 1,
+						  rows, toc_top);
+				if (hit == H_UP && toc_top > 0) {
+					toc_top--;
+					draw_toc();
+				} else if (hit == H_DN && toc_top < max_top) {
+					toc_top++;
+					draw_toc();
+				} else if (hit == H_PUP) {
+					toc_top -= rows > 1 ? rows - 1 : 1;
+					toc_clamp_top();
+					draw_toc();
+				} else if (hit == H_PDN) {
+					toc_top += rows > 1 ? rows - 1 : 1;
+					toc_clamp_top();
+					draw_toc();
+				} else if (hit == H_THUMB) {
+					int ty = bar_thumb_y(art_wh, top,
+							     toc_n > 0 ? toc_n : 1,
+							     rows, toc_top);
+					toc_sb_drag = 1;
+					toc_sb_grab = (ty >= 0) ? (y - ty) : (SBW / 2);
+				}
+				return;
+			}
+			if (toc_n > 0 && y >= top + MY) {
+				int idx = toc_top + (y - top - MY) / TOC_ROW_H;
+				if (idx >= 0 && idx < toc_n)
+					toc_jump(idx);
+			}
+			return;
+		}
+	}
+
 	if (split_on) {
 		int mid = split_x();
 		if (x >= mid && x < mid + DIV_W) {
@@ -2732,6 +2856,25 @@ static void on_click_art(int x, int y, int clicks)
 
 static void on_drag_art(int x, int y)
 {
+	if (toc_sb_drag) {
+		int rows = toc_rows();
+		int max_top = toc_n > rows ? toc_n - rows : 0;
+		int top = content_top();
+		int track = (art_wh - chrome_bot) - top - 3 * SBW;
+		if (max_top > 0 && track > 0) {
+			long num = (long)(y - toc_sb_grab - (top + SBW)) * max_top;
+			int pos = (int)((num + track / 2) / track);
+			if (pos < 0)
+				pos = 0;
+			if (pos > max_top)
+				pos = max_top;
+			if (pos != toc_top) {
+				toc_top = pos;
+				draw_toc();
+			}
+		}
+		return;
+	}
 	if (sb_drag_pane >= 0) {
 		int pi = sb_drag_pane;
 		struct art_pane *pn = &panes[pi];
@@ -2807,6 +2950,7 @@ static void on_drag_art(int x, int y)
 
 static void on_up_art(void)
 {
+	toc_sb_drag = 0;
 	sb_drag_pane = -1;
 	tab_drag = -1;
 	div_drag = 0;
@@ -2865,11 +3009,11 @@ static void bookmark_here(void)
 	draw_article();
 }
 
-/* ---- Table of Contents window ---- */
+/* ---- Table of Contents sidebar ---- */
 
 static int toc_rows(void)
 {
-	int h = toc_wh - chrome_bot - MY * 2;
+	int h = (art_wh - chrome_bot) - content_top() - MY * 2;
 	int r = h / TOC_ROW_H;
 	return r > 1 ? r : 1;
 }
@@ -2956,7 +3100,7 @@ static void toc_rebuild(void)
 	toc_pin_line = -1;
 	toc_sb_drag = 0;
 	if (!pn->loaded || !pn->art.text || !pn->art.style || pn->art.len == 0) {
-		if (toc_win >= 0)
+		if (toc_open)
 			draw_toc();
 		return;
 	}
@@ -3022,79 +3166,88 @@ static void toc_rebuild(void)
 		}
 	}
 
-	if (toc_win >= 0)
+	if (toc_open)
 		draw_toc();
+}
+
+static void draw_toc_sidebar(void)
+{
+	int sb0, sb1, b0, b1, ax0, ax1;
+	int y0, y1, bg, tc, tc_inv, rows, r, y, max_w, active;
+	char glyph;
+	int gx, gy, fh;
+
+	if (art_win < 0)
+		return;
+	toc_layout_rects(&sb0, &sb1, &b0, &b1, &ax0, &ax1);
+	y0 = content_top();
+	y1 = art_wh - chrome_bot;
+	bg = dark_mode() ? NUG_BLACK : NUG_WHITE;
+	tc = dark_mode() ? NUG_TEXT_WHITE : NUG_TEXT_BLACK;
+	tc_inv = dark_mode() ? NUG_TEXT_BLACK : NUG_TEXT_WHITE;
+
+	/* Sidebar TOC list + scrollbar when expanded */
+	if (toc_open && sb1 > sb0 + SBW) {
+		toc_clamp_top();
+		rows = toc_rows();
+		max_w = (sb1 - SBW) - sb0 - 8;
+		if (max_w < 16)
+			max_w = 16;
+
+		nug_fill(art_win, sb0, y0, sb1 - SBW, y1, bg);
+		if (toc_n == 0) {
+			const char *msg = "No article";
+			nug_text(art_win, sb0 + 4, y0 + MY + 2, NUG_SYSTEM, tc,
+				 msg, (int)strlen(msg));
+		} else {
+			active = toc_active_index();
+			for (r = 0; r < rows && toc_top + r < toc_n; r++) {
+				int idx = toc_top + r;
+				const char *s = toc_items[idx].label;
+				int n = (int)strlen(s);
+				y = y0 + MY + r * TOC_ROW_H;
+				while (n > 1 && nug_text_w(NUG_SYSTEM, s, n) > max_w)
+					n--;
+				if (idx == active) {
+					nug_fill(art_win, sb0 + 2, y,
+						 sb1 - SBW - 2, y + TOC_ROW_H - 1,
+						 dark_mode() ? NUG_WHITE : NUG_BLACK);
+					nug_text(art_win, sb0 + 4, y + 1,
+						 NUG_SYSTEM, tc_inv, s, n);
+				} else {
+					nug_text(art_win, sb0 + 4, y + 1,
+						 NUG_SYSTEM, tc, s, n);
+				}
+			}
+		}
+		draw_scrollbar(art_win, sb1, art_wh, y0,
+			       toc_n > 0 ? toc_n : 1, rows, toc_top);
+	}
+
+	/* Always-visible toggle strip with '<' / '>' button */
+	nug_fill(art_win, b0, y0, b1, y1, NUG_GRAY);
+	nug_fill(art_win, b0, y0, b0 + 1, y1, NUG_BLACK);
+	nug_fill(art_win, b1 - 1, y0, b1, y1, NUG_BLACK);
+	if (prefs.toc_side == TOC_SIDE_RIGHT)
+		glyph = toc_open ? '>' : '<';
+	else
+		glyph = toc_open ? '<' : '>';
+	fh = nug_font_h(NUG_SYSTEM);
+	gy = y0 + (y1 - y0 - fh) / 2;
+	if (gy < y0 + 2)
+		gy = y0 + 2;
+	nug_fill(art_win, b0 + 1, gy - 4, b1 - 1, gy + fh + 4, NUG_WHITE);
+	nug_frame(art_win, b0, gy - 5, b1, gy + fh + 5);
+	gx = b0 + (TOC_BTN_W - nug_text_w(NUG_SYSTEM, &glyph, 1)) / 2;
+	nug_text(art_win, gx, gy, NUG_SYSTEM, NUG_TEXT_BLACK, &glyph, 1);
 }
 
 static void draw_toc(void)
 {
-	int bg, tc, tc_inv, rows, r, y, max_w, active;
-	int y1bar, fh;
-	char foot[32], nbuf[16];
-
-	if (toc_win < 0)
+	if (art_win < 0)
 		return;
-	toc_clamp_top();
-	bg = dark_mode() ? NUG_BLACK : NUG_WHITE;
-	tc = dark_mode() ? NUG_TEXT_WHITE : NUG_TEXT_BLACK;
-	tc_inv = dark_mode() ? NUG_TEXT_BLACK : NUG_TEXT_WHITE;
-	rows = toc_rows();
-	y1bar = toc_wh - chrome_bot;
-	max_w = toc_ww - SBW - MX * 2;
-	if (max_w < 20)
-		max_w = 20;
-
-	nug_fill(toc_win, 0, 0, toc_ww - SBW, y1bar, bg);
-
-	if (toc_n == 0) {
-		const char *msg = "No article open";
-		nug_text(toc_win, MX, MY + 2, NUG_SYSTEM, tc, msg, (int)strlen(msg));
-	} else {
-		active = toc_active_index();
-		for (r = 0; r < rows && toc_top + r < toc_n; r++) {
-			int idx = toc_top + r;
-			const char *s = toc_items[idx].label;
-			int n = (int)strlen(s);
-			y = MY + r * TOC_ROW_H;
-			while (n > 1 && nug_text_w(NUG_SYSTEM, s, n) > max_w)
-				n--;
-			if (idx == active) {
-				nug_fill(toc_win, MX - 2, y,
-					 toc_ww - SBW - MX + 2, y + TOC_ROW_H - 1,
-					 dark_mode() ? NUG_WHITE : NUG_BLACK);
-				nug_text(toc_win, MX, y + 1, NUG_SYSTEM, tc_inv, s, n);
-			} else {
-				nug_text(toc_win, MX, y + 1, NUG_SYSTEM, tc, s, n);
-			}
-		}
-	}
-
-	draw_scrollbar(toc_win, toc_ww, toc_wh, 0, toc_n > 0 ? toc_n : 1, rows, toc_top);
-
-	/* Bottom status strip + grow box */
-	fh = nug_font_h(NUG_MONO);
-	nug_fill(toc_win, 0, y1bar - 1, toc_ww, y1bar, NUG_BLACK);
-	nug_fill(toc_win, 0, y1bar, toc_ww - SBW, toc_wh, NUG_WHITE);
-	foot[0] = '\0';
-	if (toc_n > 1) {
-		fmt_uint(nbuf, (unsigned long)(toc_n - 1));
-		scat(foot, nbuf);
-		scat(foot, toc_n == 2 ? " section" : " sections");
-	} else if (toc_n == 1) {
-		scat(foot, "No sections");
-	}
-	{
-		int maxn = (toc_ww - SBW - 8) / nug_text_w(NUG_MONO, "M", 1);
-		int fn = (int)strlen(foot);
-		if (maxn < 1)
-			maxn = 1;
-		if (fn > maxn)
-			fn = maxn;
-		if (fn > 0)
-			nug_text(toc_win, 4, y1bar + (chrome_bot - fh) / 2,
-				 NUG_MONO, NUG_CELLS, foot, fn);
-	}
-	draw_grow_box(toc_win, toc_ww, toc_wh);
+	draw_toc_sidebar();
+	nug_show();
 }
 
 static void toc_jump(int idx)
@@ -3117,148 +3270,18 @@ static void toc_jump(int idx)
 		draw_toc();
 }
 
-static void toc_open_win(void)
+static void toc_set_open(int open)
 {
-	if (toc_win >= 0) {
-		toc_rebuild();
+	open = open ? 1 : 0;
+	if (toc_open == open)
 		return;
-	}
-	if (toc_ww < 120)
-		toc_ww = 180;
-	if (toc_wh < 100)
-		toc_wh = 240;
-	toc_win = nug_window_at(toc_x, toc_y, toc_ww, toc_wh,
-				NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS,
-				"Table of Contents");
-	if (toc_win < 0)
-		return;
-	nug_min_size(toc_win, 120, 100);
-	nug_item_check(M_TOC, 1);
-	toc_rebuild();
-}
-
-static void toc_close_win(void)
-{
-	if (toc_win >= 0)
-		nug_close(toc_win);
-	toc_win = -1;
+	toc_open = open;
 	toc_sb_drag = 0;
-	nug_item_check(M_TOC, 0);
-}
-
-static int toc_event(struct nug_event *e)
-{
-	int rows, max_top, y1bar;
-
-	if (toc_win < 0 || e->win != toc_win)
-		return 0;
-	rows = toc_rows();
-	max_top = toc_n > rows ? toc_n - rows : 0;
-	y1bar = toc_wh - chrome_bot;
-
-	switch (e->type) {
-	case NUG_CLOSED:
-		toc_win = -1;
-		toc_sb_drag = 0;
-		nug_item_check(M_TOC, 0);
-		save_geom_if_dirty();
-		return 1;
-	case NUG_BOUNDS:
-		if (e->x != toc_x || e->y != toc_y || e->x1 != toc_ww || e->y1 != toc_wh) {
-			toc_x = prefs.toc_x = e->x;
-			toc_y = prefs.toc_y = e->y;
-			toc_ww = prefs.toc_w = e->x1;
-			toc_wh = prefs.toc_h = e->y1;
-			geom_dirty = 1;
-		}
-		return 1;
-	case NUG_SIZE:
-		toc_ww = prefs.toc_w = e->x;
-		toc_wh = prefs.toc_h = e->y;
-		geom_dirty = 1;
-		toc_clamp_top();
-		draw_toc();
-		return 1;
-	case NUG_EXPOSE:
-		draw_toc();
-		return 1;
-	case NUG_DOWN:
-		if (e->y >= y1bar)
-			return 1;
-		if (e->x >= toc_ww - SBW) {
-			int hit = bar_hit(e->y, toc_wh, 0,
-					  toc_n > 0 ? toc_n : 1, rows, toc_top);
-			if (hit == H_UP && toc_top > 0) {
-				toc_top--;
-				draw_toc();
-			} else if (hit == H_DN && toc_top < max_top) {
-				toc_top++;
-				draw_toc();
-			} else if (hit == H_PUP) {
-				toc_top -= rows > 1 ? rows - 1 : 1;
-				toc_clamp_top();
-				draw_toc();
-			} else if (hit == H_PDN) {
-				toc_top += rows > 1 ? rows - 1 : 1;
-				toc_clamp_top();
-				draw_toc();
-			} else if (hit == H_THUMB) {
-				int ty = bar_thumb_y(toc_wh, 0,
-						     toc_n > 0 ? toc_n : 1,
-						     rows, toc_top);
-				toc_sb_drag = 1;
-				toc_sb_grab = (ty >= 0) ? (e->y - ty) : (SBW / 2);
-			}
-			return 1;
-		}
-		if (toc_n > 0 && e->y >= MY) {
-			int idx = toc_top + (e->y - MY) / TOC_ROW_H;
-			if (idx >= 0 && idx < toc_n)
-				toc_jump(idx);
-		}
-		return 1;
-	case NUG_DRAG:
-		if (toc_sb_drag && max_top > 0) {
-			int track = y1bar - 3 * SBW;
-			if (track > 0) {
-				long num = (long)(e->y - toc_sb_grab - SBW) * max_top;
-				int pos = (int)(num / track);
-				if (pos < 0)
-					pos = 0;
-				if (pos > max_top)
-					pos = max_top;
-				if (pos != toc_top) {
-					toc_top = pos;
-					draw_toc();
-				}
-			}
-		}
-		return 1;
-	case NUG_UP:
-		toc_sb_drag = 0;
-		return 1;
-	case NUG_KEY:
-		if (e->n >= 3 && e->key[0] == 27 && e->key[1] == '[') {
-			if (e->key[2] == 'A' && toc_top > 0) {
-				toc_top--;
-				draw_toc();
-			} else if (e->key[2] == 'B' && toc_top < max_top) {
-				toc_top++;
-				draw_toc();
-			} else if (e->key[2] == '5') {
-				toc_top -= rows > 1 ? rows - 1 : 1;
-				toc_clamp_top();
-				draw_toc();
-			} else if (e->key[2] == '6') {
-				toc_top += rows > 1 ? rows - 1 : 1;
-				toc_clamp_top();
-				draw_toc();
-			}
-		}
-		return 1;
-	default:
-		return 1;
-	}
+	prefs.toc_open = toc_open;
+	geom_dirty = 1;
+	nug_item_check(M_TOC, toc_open);
+	rewrap_all();
+	draw_article();
 }
 
 static void setup_menus(void)
@@ -3358,13 +3381,9 @@ static void on_menu(int id)
 		prefs.dark_mode = !prefs.dark_mode;
 		prefs_save(&prefs);
 		draw_article();
-		draw_toc();
 		break;
 	case M_TOC:
-		if (toc_win >= 0)
-			toc_close_win();
-		else
-			toc_open_win();
+		toc_set_open(!toc_open);
 		break;
 	case M_SETTINGS:
 		settings_open();
@@ -3385,10 +3404,7 @@ int main(void)
 	art_y = prefs.art_y;
 	art_ww = prefs.art_w;
 	art_wh = prefs.art_h;
-	toc_x = prefs.toc_x;
-	toc_y = prefs.toc_y;
-	toc_ww = prefs.toc_w;
-	toc_wh = prefs.toc_h;
+	toc_open = prefs.toc_open ? 1 : 0;
 	bm_load(&bms);
 	wiki_pack_init(&pack);
 	wiki_article_init(&panes[0].art);
@@ -3400,6 +3416,7 @@ int main(void)
 	main_tab = prefs.start_tab;
 
 	setup_menus();
+	nug_item_check(M_TOC, toc_open);
 	chrome_bot = nug_font_h(NUG_MONO) + 2;
 
 	try_open_default_corpus();
@@ -3435,8 +3452,6 @@ int main(void)
 			continue;
 		}
 		if (settings_event(&e))
-			continue;
-		if (toc_event(&e))
 			continue;
 		if (art_win < 0 || e.win != art_win)
 			continue;
@@ -3486,7 +3501,6 @@ done:
 	save_geom_if_dirty();
 	maybe_save_session();
 	busy_end();
-	toc_close_win();
 	settings_close();
 	if (art_win >= 0)
 		nug_close(art_win);
