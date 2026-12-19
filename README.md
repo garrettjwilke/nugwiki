@@ -108,7 +108,7 @@ quits (and can save the session).
 | Return | Search; Return again opens selected (that tab becomes the article) |
 | Up / Down | Move selection |
 | Double-click | Open article (with “Loading article…” popup) |
-| Bookmarks + Delete | Remove selected bookmark |
+| Bookmarks + Delete/Backspace, or Edit > Delete Bookmark | Confirm, then remove selected bookmark |
 | Cmd-D | Bookmark current article |
 | NugWiki > Settings… | Scroll, start tab, session, link click, font, dark |
 | Click tab | Switch tab |

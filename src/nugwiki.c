@@ -54,6 +54,7 @@ enum {
 	M_SPLIT,
 	M_CLOSE_TAB,
 	M_NEW_TAB,
+	M_BM_DELETE,
 };
 
 enum {
@@ -527,6 +528,115 @@ static void alert_modal(const char *title, const char *text)
 	}
 done:
 	nug_close(win);
+}
+
+/* Yes/No confirmation dialog. Returns 1 for Yes, 0 for No/closed. */
+static int confirm_modal(const char *title, const char *text)
+{
+	struct nug_event e;
+	const char *p, *q;
+	int fh = nug_font_h(NUG_SYSTEM);
+	int aw, ah, bw = 64, gap = 16;
+	int bx_no, bx_yes, by;
+	int win, w, t, y, first, result = 0;
+
+	if (!text)
+		return 0;
+	w = 200;
+	ah = 12 + fh / 2;
+	for (p = text; *p; p = *q ? q + 1 : q) {
+		q = strchr(p, '\n');
+		if (!q)
+			q = p + strlen(p);
+		t = nug_text_w(NUG_SYSTEM, p, (int)(q - p)) + 1;
+		if (t > w)
+			w = t;
+		ah += (*q == '\n' && q == p) ? fh / 2 + 1 : fh + 2;
+	}
+	aw = w + 32;
+	if (aw < 232)
+		aw = 232;
+	bx_yes = aw - 16 - bw;
+	bx_no = bx_yes - gap - bw;
+	by = ah + 10;
+	ah = by + fh + 8 + 14;
+	win = nug_window(aw, ah, NUG_REDRAWS, title ? title : "NugWiki");
+	if (win < 0)
+		return 0;
+
+	for (;;) {
+		if (nug_event(&e, -1) < 0) {
+			result = 0;
+			break;
+		}
+		if (e.win != win && e.type != NUG_CLOSED)
+			continue;
+		switch (e.type) {
+		case NUG_EXPOSE:
+			nug_fill(win, 0, 0, aw, ah, NUG_WHITE);
+			y = 12;
+			first = 1;
+			for (p = text; *p; p = *q ? q + 1 : q, first = 0) {
+				q = strchr(p, '\n');
+				if (!q)
+					q = p + strlen(p);
+				nug_text(win, 16, y, NUG_SYSTEM, NUG_TEXT_BLACK,
+					 p, (int)(q - p));
+				if (first)
+					nug_text(win, 17, y, NUG_SYSTEM, NUG_TEXT_BLACK,
+						 p, (int)(q - p));
+				y += (q == p) ? fh / 2 + 1 : fh + 2;
+				if (first)
+					y += fh / 2;
+			}
+			nug_frame(win, bx_no, by, bx_no + bw, by + fh + 8);
+			nug_frame(win, bx_yes, by, bx_yes + bw, by + fh + 8);
+			nug_frame(win, bx_yes - 4, by - 3, bx_yes + bw + 4,
+				  by + fh + 11);
+			nug_frame(win, bx_yes - 3, by - 2, bx_yes + bw + 3,
+				  by + fh + 10);
+			nug_text(win, bx_no + (bw - nug_text_w(NUG_SYSTEM, "No", 2)) / 2,
+				 by + 4, NUG_SYSTEM, NUG_TEXT_BLACK, "No", 2);
+			nug_text(win, bx_yes + (bw - nug_text_w(NUG_SYSTEM, "Yes", 3)) / 2,
+				 by + 4, NUG_SYSTEM, NUG_TEXT_BLACK, "Yes", 3);
+			nug_show();
+			break;
+		case NUG_DOWN:
+			if (e.x >= bx_yes && e.x < bx_yes + bw &&
+			    e.y >= by && e.y < by + fh + 8) {
+				result = 1;
+				goto done;
+			}
+			if (e.x >= bx_no && e.x < bx_no + bw &&
+			    e.y >= by && e.y < by + fh + 8) {
+				result = 0;
+				goto done;
+			}
+			break;
+		case NUG_KEY:
+			if (e.n >= 1) {
+				char c = e.key[0];
+				if (c == '\r' || c == '\n' || c == 'y' || c == 'Y') {
+					result = 1;
+					goto done;
+				}
+				if (c == 'n' || c == 'N' ||
+				    (c == 033 && e.n == 1)) {
+					result = 0;
+					goto done;
+				}
+			}
+			break;
+		case NUG_CLOSED:
+			result = 0;
+			goto done;
+		default:
+			break;
+		}
+	}
+done:
+	nug_close(win);
+	return result;
 }
 
 /* ---- pack / search ---- */
@@ -1722,26 +1832,42 @@ static void draw_scrollbar_for_pane(int pi)
 		       pane_disp_top(pn));
 }
 
-/* Redraw only the search prompt line; plus the result list/scrollbar when a
- * previous search is cleared.  Avoids a full-window repaint on every key. */
-static void redraw_home_query(int pi, int was_searched)
+/* Draw the search input as a normal white text field (not an inactive-tab
+ * dither strip). */
+static void draw_home_search_field(int pi)
 {
-	int x0, y0, x1, y1;
+	int x0, y0, x1, y1, fx0, fy0, fx1, fy1;
 	char prompt[96];
-	int tc = dark_mode() ? NUG_TEXT_WHITE : NUG_TEXT_BLACK;
 
 	if (art_win < 0)
 		return;
 	pane_rect(pi, &x0, &y0, &x1, &y1);
+	fx0 = x0 + 4;
+	fy0 = y0 + TAB_H + 2;
+	fx1 = x1 - SBW - 4;
+	fy1 = y0 + TAB_H + ROW_H + 4;
 	prompt[0] = '\0';
 	scat(prompt, "Search: ");
 	scat(prompt, query);
 	if (pi == focus_pane)
 		scat(prompt, "_");
-	nug_fill(art_win, x0, y0 + TAB_H, x1 - SBW, y0 + TAB_H + ROW_H + 4,
-		 NUG_GRAY);
+	nug_fill(art_win, fx0, fy0, fx1, fy1, NUG_WHITE);
+	nug_frame(art_win, fx0, fy0, fx1, fy1);
 	nug_text(art_win, x0 + MX, y0 + TAB_H + 4, NUG_SYSTEM, NUG_TEXT_BLACK,
 		 prompt, (int)strlen(prompt));
+}
+
+/* Redraw only the search prompt line; plus the result list/scrollbar when a
+ * previous search is cleared.  Avoids a full-window repaint on every key. */
+static void redraw_home_query(int pi, int was_searched)
+{
+	int x0, y0, x1, y1;
+	int tc = dark_mode() ? NUG_TEXT_WHITE : NUG_TEXT_BLACK;
+
+	if (art_win < 0)
+		return;
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	draw_home_search_field(pi);
 	if (was_searched) {
 		int ly0 = y0 + TAB_H + ROW_H + 4;
 
@@ -1790,15 +1916,7 @@ static void draw_home_pane(int pi)
 
 	rows = home_list_rows(pi);
 	if (main_tab == TAB_SEARCH) {
-		char prompt[96];
-		prompt[0] = '\0';
-		scat(prompt, "Search: ");
-		scat(prompt, query);
-		if (pi == focus_pane)
-			scat(prompt, "_");
-		nug_fill(art_win, x0, y0 + TAB_H, x1 - SBW, y0 + TAB_H + ROW_H + 4, NUG_GRAY);
-		nug_text(art_win, x0 + MX, y0 + TAB_H + 4, NUG_SYSTEM, NUG_TEXT_BLACK,
-			 prompt, (int)strlen(prompt));
+		draw_home_search_field(pi);
 		nitems = searched ? nmatch : 0;
 		vis = rows - 1;
 		for (i = 0; i < nitems; i++) {
@@ -2722,6 +2840,45 @@ static void on_click_home(int pi, int x, int y, int clicks)
 	}
 }
 
+static void delete_selected_bookmark(void)
+{
+	struct art_pane *pn = fpane();
+	char msg[192];
+	int i, n;
+
+	if (!is_home_tab(pn->tab) || main_tab != TAB_BOOKMARKS) {
+		set_status("Not in bookmarks");
+		draw_article();
+		return;
+	}
+	if (bms.n <= 0 || sel_match < 0 || sel_match >= bms.n) {
+		set_status("No bookmark selected");
+		draw_article();
+		return;
+	}
+	msg[0] = '\0';
+	scat(msg, "Delete this bookmark?\n\n");
+	n = (int)strlen(bms.item[sel_match].title);
+	if (n > 60)
+		n = 60;
+	for (i = 0; i < n; i++)
+		msg[strlen(msg)] = bms.item[sel_match].title[i];
+	scat(msg, "\n\nThis cannot be undone.");
+	if (!confirm_modal("Delete Bookmark", msg)) {
+		draw_article();
+		return;
+	}
+	bm_del(&bms, sel_match);
+	if (sel_match >= bms.n && sel_match > 0)
+		sel_match--;
+	if (sel_match < list_top)
+		list_top = sel_match;
+	if (bms.n == 0)
+		list_top = 0;
+	set_status("Bookmark removed");
+	draw_article();
+}
+
 static void handle_key_home(const char *k, int n)
 {
 	int i, nitems, vis, rows;
@@ -2767,13 +2924,7 @@ static void handle_key_home(const char *k, int n)
 		return;
 	}
 	if (main_tab == TAB_BOOKMARKS && (k[0] == 8 || k[0] == 127)) {
-		if (bms.n > 0 && sel_match < bms.n) {
-			bm_del(&bms, sel_match);
-			if (sel_match >= bms.n && sel_match > 0)
-				sel_match--;
-			set_status("Bookmark removed");
-			draw_article();
-		}
+		delete_selected_bookmark();
 		return;
 	}
 	if (main_tab != TAB_SEARCH)
@@ -3489,6 +3640,7 @@ static void setup_menus(void)
 
 	nug_item(NUG_FILE, "Open Corpus...", M_OPEN, 'O');
 	nug_item(NUG_FILE, "-", 0, 0);
+	nug_item(NUG_EDIT, "Delete Bookmark", M_BM_DELETE, 0);
 
 	m_go = nug_menu("Go");
 	nug_item(m_go, "New Tab", M_NEW_TAB, 'T');
@@ -3529,6 +3681,7 @@ static void setup_menus(void)
 		"+ / Cmd-T: new Search tab.\n"
 		"Cmd or Option+click a link: new tab.\n"
 		"Plain link click replaces the current tab.\n"
+		"Delete/Backspace in Bookmarks removes one.\n"
 		"Click x on a tab to close it.\n"
 		"Drag tabs to reorder.\n"
 		"Drag the scrollbar thumb to scroll;\n"
@@ -3586,6 +3739,9 @@ static void on_menu(int id)
 		break;
 	case M_SETTINGS:
 		settings_open();
+		break;
+	case M_BM_DELETE:
+		delete_selected_bookmark();
 		break;
 	}
 }
