@@ -55,7 +55,30 @@ enum {
 	M_CLOSE_TAB,
 	M_NEW_TAB,
 	M_BM_DELETE,
+	M_GAME,
+	M_GAME_END,
 };
+
+#define GAME_PATH_MAX 64
+#define GAME_NAME_MAX 80
+
+struct wiki_game {
+	int active;        /* round in progress (or stats dialog open) */
+	int finished;      /* target reached */
+	int pending_click; /* next open_entry came from an article link */
+	int start_entry;
+	int target_entry;
+	char start_title[WIKI_TITLE_MAX];
+	char target_title[WIKI_TITLE_MAX];
+	long long start_ms;
+	int elapsed_sec;
+	int shown_sec;
+	int clicks;
+	int path_n;
+	char path[GAME_PATH_MAX][GAME_NAME_MAX];
+};
+
+static struct wiki_game game;
 
 enum {
 	TAB_HIT_NONE = -1,
@@ -213,6 +236,13 @@ static void toc_set_open(int open);
 static int toc_sidebar_w(void);
 static void toc_layout_rects(int *sb_x0, int *sb_x1, int *bar_x0, int *bar_x1,
 			     int *art_x0, int *art_x1);
+static void game_finish(void);
+static void game_record_click(const char *title);
+static void game_update_menus(void);
+static void game_end_mode(void);
+static void game_redraw_clock(void);
+static int game_setup_event(struct nug_event *e);
+static void game_setup_close(void);
 
 /* ---- helpers ---- */
 
@@ -1042,6 +1072,8 @@ static void session_capture(struct session_state *s)
 static void maybe_save_session(void)
 {
 	struct session_state s;
+	if (game.active)
+		return;
 	/* Only remove the session file when the user turns the option off
 	 * in Settings — never as a side effect of tab/home ops while the
 	 * flag is merely unset (e.g. prefs failed to load). */
@@ -1243,7 +1275,7 @@ static void update_art_title(void)
 static int open_entry(int entry, int push, int new_tab)
 {
 	char tbuf[WIKI_TITLE_MAX];
-	int resolved, ti, pi;
+	int resolved, ti, pi, prev_entry;
 	struct art_pane *pn;
 
 	resolved = resolve_entry(entry, NULL, tbuf);
@@ -1252,6 +1284,11 @@ static int open_entry(int entry, int push, int new_tab)
 
 	pi = focus_pane;
 	pn = &panes[pi];
+	prev_entry = (pn->tab >= 0 && pn->tab < ntabs) ? tabs[pn->tab].entry : -1;
+	if (game.active) {
+		new_tab = 0;
+		push = 0;
+	}
 
 	if (new_tab) {
 		if (ntabs >= ART_TAB_MAX) {
@@ -1303,8 +1340,15 @@ static int open_entry(int entry, int push, int new_tab)
 		return -1;
 	}
 	set_status(tabs[ti].title);
+	if (game.active && game.pending_click) {
+		game.pending_click = 0;
+		if (resolved != prev_entry)
+			game_record_click(tabs[ti].title);
+	}
 	update_art_title();
 	draw_article();
+	if (game.active && resolved == game.target_entry)
+		game_finish();
 	return 0;
 }
 
@@ -1327,10 +1371,890 @@ static int open_title(const char *title, int push, int new_tab)
 	return open_entry(ent, push, new_tab);
 }
 
+/* ---- Wiki Game ---- */
+
+#define GW_W 460
+#define GW_H 304
+#define GW_FIELD_H 20
+#define GW_START_FIELD_Y 38
+#define GW_END_FIELD_Y 96
+#define GW_START_ROW_Y 22
+#define GW_END_ROW_Y 80
+#define GW_HINT_Y 124
+#define GW_RES_Y 142
+#define GW_LIST_Y 158
+#define GW_ROW_H 14
+#define GW_RES_ROWS 7
+#define GW_BTN_Y 272
+#define GW_BTN_W 72
+#define GW_BTN_H 20
+#define GW_START_BTN_X (GW_W - 16 - GW_BTN_W)
+#define GW_CANCEL_BTN_X (GW_START_BTN_X - 16 - GW_BTN_W)
+#define GW_RADIO_RAND_X 16
+#define GW_RADIO_TITLE_X 150
+
+static int gwin = -1;
+static int gs_start_random = 1;
+static int gs_end_random = 1;
+static int gs_field = -1; /* -1 none, 0 start, 1 end */
+static char gs_start[WIKI_TITLE_MAX];
+static char gs_end[WIKI_TITLE_MAX];
+static char gs_err[80];
+static int gs_results_field = -1;
+static int gs_match_idx[WIKI_SEARCH_MAX];
+static char gs_match_title[WIKI_SEARCH_MAX][WIKI_TITLE_MAX];
+static int gs_nmatch, gs_sel, gs_top;
+
+static void game_copy_str(char *dst, const char *src)
+{
+	int i;
+
+	for (i = 0; i < WIKI_TITLE_MAX - 1 && src && src[i]; i++)
+		dst[i] = src[i];
+	dst[i] = '\0';
+}
+
+static void game_format_time(int sec, char *out)
+{
+	char nbuf[16];
+
+	if (sec < 0)
+		sec = 0;
+	out[0] = '\0';
+	fmt_uint(out, (unsigned long)(sec / 60));
+	scat(out, ":");
+	if (sec % 60 < 10)
+		scat(out, "0");
+	fmt_uint(nbuf, (unsigned long)(sec % 60));
+	scat(out, nbuf);
+}
+
+static void game_record_click(const char *title)
+{
+	int i;
+
+	game.clicks++;
+	if (game.path_n < GAME_PATH_MAX) {
+		for (i = 0; i < GAME_NAME_MAX - 1 && title[i]; i++)
+			game.path[game.path_n][i] = title[i];
+		game.path[game.path_n][i] = '\0';
+		game.path_n++;
+	}
+}
+
+static void game_update_menus(void)
+{
+	int en = !game.active;
+
+	nug_item_enable(M_OPEN, en);
+	nug_item_enable(M_NEW_TAB, en);
+	nug_item_enable(M_RANDOM, en);
+	nug_item_enable(M_BACK, en);
+	nug_item_enable(M_CLOSE_TAB, en);
+	nug_item_enable(M_GAME, en);
+	nug_item_enable(M_GAME_END, !en);
+}
+
+static int game_fit_chars(const char *s, int maxw)
+{
+	int n = (int)strlen(s);
+
+	if (n <= 0 || maxw <= 0)
+		return 0;
+	while (n > 1 && nug_text_w(NUG_SYSTEM, s, n) > maxw)
+		n--;
+	return n;
+}
+
+static int game_lookup_title(const char *in, int *entry, char *title)
+{
+	struct wiki_idx e;
+	int idx, res;
+
+	if (!pack_open || !in || !in[0])
+		return -1;
+	idx = wiki_find_title(&pack, in, &e);
+	if (idx < 0)
+		return -1;
+	res = resolve_entry(idx, NULL, title);
+	if (res < 0)
+		return -1;
+	*entry = res;
+	return 0;
+}
+
+static int game_random_pick(int avoid_entry, int *entry, char *title)
+{
+	struct wiki_idx e;
+	uint32_t n;
+	int try, pick, res;
+
+	if (!pack_open)
+		return -1;
+	n = pack.meta.n_entries;
+	if (n == 0)
+		return -1;
+	for (try = 0; try < 200; try++) {
+		pick = (int)((unsigned)rand() % n);
+		if (pick == avoid_entry)
+			continue;
+		if (wiki_read_entry(&pack, pick, &e) != 0)
+			continue;
+		if (e.flags & WIKI_IDX_REDIRECT)
+			continue;
+		res = resolve_entry(pick, NULL, title);
+		if (res < 0 || res == avoid_entry)
+			continue;
+		*entry = res;
+		return 0;
+	}
+	return -1;
+}
+
+static int start_game_round(int se, int te, const char *st, const char *tt)
+{
+	int p;
+
+	(void)scroll_flush_pending();
+	unload_pane(0);
+	unload_pane(1);
+	memset(tabs, 0, sizeof(tabs));
+	ntabs = 0;
+	split_on = 0;
+	focus_pane = 0;
+	for (p = 0; p < 2; p++) {
+		panes[p].tab = -1;
+		panes[p].loaded = 0;
+	}
+	home_scroll_pending = 0;
+	home_scroll_target = 0;
+	list_top = 0;
+	game.active = 1;
+	game.finished = 0;
+	game.pending_click = 0;
+	game.start_entry = se;
+	game.target_entry = te;
+	game_copy_str(game.start_title, st);
+	game_copy_str(game.target_title, tt);
+	game.start_ms = now_ms();
+	game.elapsed_sec = 0;
+	game.shown_sec = 0;
+	game.clicks = 0;
+	game.path_n = 0;
+	game_update_menus();
+	return open_entry(se, 0, 0);
+}
+
+static void game_draw_button(int win, int x, int y, const char *lab, int primary)
+{
+	int tw = nug_text_w(NUG_SYSTEM, lab, (int)strlen(lab));
+
+	nug_fill(win, x - 2, y - 2, x + GW_BTN_W + 2, y + GW_BTN_H + 2,
+		 NUG_WHITE);
+	nug_fill(win, x, y, x + GW_BTN_W, y + GW_BTN_H, NUG_WHITE);
+	nug_frame(win, x, y, x + GW_BTN_W, y + GW_BTN_H);
+	if (primary)
+		nug_frame(win, x - 1, y - 1, x + GW_BTN_W + 1, y + GW_BTN_H + 1);
+	nug_text(win, x + (GW_BTN_W - tw) / 2, y + 4, NUG_SYSTEM,
+		 NUG_TEXT_BLACK, lab, (int)strlen(lab));
+}
+
+static void game_radio(int win, int x, int y, int on, const char *lab)
+{
+	nug_frame(win, x, y + 1, x + 12, y + 13);
+	if (on)
+		nug_fill(win, x + 3, y + 4, x + 9, y + 10, NUG_BLACK);
+	nug_text(win, x + 20, y + 1, NUG_SYSTEM, NUG_TEXT_BLACK,
+		 lab, (int)strlen(lab));
+}
+
+static void game_heading(int win, int x, int y, const char *s)
+{
+	nug_text(win, x, y, NUG_SYSTEM, NUG_TEXT_BLACK, s, (int)strlen(s));
+	nug_text(win, x + 1, y, NUG_SYSTEM, NUG_TEXT_BLACK, s, (int)strlen(s));
+}
+
+static void game_setup_field(int win, int x, int y, int w, const char *s,
+			     int active)
+{
+	char tmp[WIKI_TITLE_MAX + 2];
+	int len = (int)strlen(s);
+	int total = len + (active ? 1 : 0);
+	int maxc = (w - 8) / nug_text_w(NUG_SYSTEM, "M", 1);
+	int start, show, i;
+
+	if (maxc < 1)
+		maxc = 1;
+	start = total > maxc ? total - maxc : 0;
+	show = total - start;
+	for (i = 0; i < show; i++) {
+		int pos = start + i;
+		if (pos < len)
+			tmp[i] = s[pos];
+		else
+			tmp[i] = active ? '_' : ' ';
+	}
+	tmp[show] = '\0';
+	nug_fill(win, x, y, x + w, y + GW_FIELD_H, NUG_WHITE);
+	nug_frame(win, x, y, x + w, y + GW_FIELD_H);
+	nug_text(win, x + 4, y + 4, NUG_SYSTEM, NUG_TEXT_BLACK, tmp, show);
+}
+
+static void game_setup_clear_results(void)
+{
+	gs_results_field = -1;
+	gs_nmatch = 0;
+	gs_sel = 0;
+	gs_top = 0;
+}
+
+static void game_setup_draw_field(int field)
+{
+	int y = field == 0 ? GW_START_FIELD_Y : GW_END_FIELD_Y;
+	const char *s = field == 0 ? gs_start : gs_end;
+	int active = field == 0 ? (!gs_start_random && gs_field == 0) :
+				  (!gs_end_random && gs_field == 1);
+
+	if (gwin < 0)
+		return;
+	game_setup_field(gwin, 16, y, GW_W - 32, s, active);
+}
+
+static void game_setup_draw_hint(void)
+{
+	const char *hint;
+
+	if (gwin < 0)
+		return;
+	nug_fill(gwin, 16, GW_HINT_Y, GW_W - 16,
+		 GW_HINT_Y + nug_font_h(NUG_SYSTEM) + 2, NUG_WHITE);
+	if (gs_err[0])
+		hint = gs_err;
+	else
+		hint = "Type a title, Return to search, double-click a match.";
+	nug_text(gwin, 16, GW_HINT_Y, NUG_SYSTEM, NUG_TEXT_BLACK,
+		 hint, (int)strlen(hint));
+}
+
+static void game_setup_draw_results(void)
+{
+	int r;
+	char line[48], nbuf[16];
+
+	if (gwin < 0)
+		return;
+	nug_fill(gwin, 12, GW_RES_Y, GW_W - 12, GW_BTN_Y - 4, NUG_WHITE);
+	if (gs_results_field < 0)
+		return;
+	line[0] = '\0';
+	scat(line, gs_results_field == 0 ? "Start matches: " : "End matches: ");
+	fmt_uint(nbuf, (unsigned long)gs_nmatch);
+	scat(line, nbuf);
+	if (gs_nmatch > GW_RES_ROWS)
+		scat(line, "  (Up/Down)");
+	nug_text(gwin, 16, GW_RES_Y, NUG_SYSTEM, NUG_TEXT_BLACK,
+		 line, (int)strlen(line));
+	for (r = 0; r < GW_RES_ROWS; r++) {
+		int idx = gs_top + r;
+		int y = GW_LIST_Y + r * GW_ROW_H;
+
+		if (idx >= gs_nmatch)
+			break;
+		if (idx == gs_sel)
+			nug_fill(gwin, 12, y - 1, GW_W - 12,
+				 y + GW_ROW_H - 2, NUG_GRAY);
+		nug_text(gwin, 16, y, NUG_SYSTEM, NUG_TEXT_BLACK,
+			 gs_match_title[idx],
+			 (int)strlen(gs_match_title[idx]));
+	}
+}
+
+static void game_setup_draw(void)
+{
+	if (gwin < 0)
+		return;
+	nug_fill(gwin, 0, 0, GW_W, GW_H, NUG_WHITE);
+
+	game_heading(gwin, 16, 8, "Start article");
+	game_radio(gwin, GW_RADIO_RAND_X, GW_START_ROW_Y, gs_start_random,
+		   "Random");
+	game_radio(gwin, GW_RADIO_TITLE_X, GW_START_ROW_Y, !gs_start_random,
+		   "Title:");
+	game_setup_draw_field(0);
+
+	game_heading(gwin, 16, 66, "End article");
+	game_radio(gwin, GW_RADIO_RAND_X, GW_END_ROW_Y, gs_end_random,
+		   "Random");
+	game_radio(gwin, GW_RADIO_TITLE_X, GW_END_ROW_Y, !gs_end_random,
+		   "Title:");
+	game_setup_draw_field(1);
+
+	game_setup_draw_hint();
+	game_setup_draw_results();
+	game_draw_button(gwin, GW_CANCEL_BTN_X, GW_BTN_Y, "Cancel", 0);
+	game_draw_button(gwin, GW_START_BTN_X, GW_BTN_Y, "Start", 1);
+	nug_show();
+}
+
+static void game_setup_close(void)
+{
+	if (gwin >= 0)
+		nug_close(gwin);
+	gwin = -1;
+	gs_field = -1;
+}
+
+static void game_setup_open(void)
+{
+	if (game.active)
+		return;
+	if (gwin >= 0)
+		return;
+	if (!pack_open) {
+		set_status("Open a corpus first");
+		draw_article();
+		return;
+	}
+	gs_start_random = 1;
+	gs_end_random = 1;
+	gs_field = -1;
+	gs_start[0] = '\0';
+	gs_end[0] = '\0';
+	gs_err[0] = '\0';
+	game_setup_clear_results();
+	gwin = nug_window(GW_W, GW_H, NUG_REDRAWS, "Wiki Game");
+	if (gwin < 0) {
+		set_status("Too many windows");
+		return;
+	}
+	game_setup_draw();
+}
+
+static void game_setup_run_search(int field)
+{
+	const char *q = field == 0 ? gs_start : gs_end;
+	struct wiki_idx e;
+	int lo, i;
+
+	gs_results_field = field;
+	gs_nmatch = 0;
+	gs_sel = 0;
+	gs_top = 0;
+	gs_err[0] = '\0';
+	if (!pack_open) {
+		scat(gs_err, "No corpus loaded.");
+		return;
+	}
+	if (!q[0]) {
+		scat(gs_err, "Type a title first.");
+		gs_results_field = -1;
+		return;
+	}
+	lo = wiki_prefix_lower(&pack, q);
+	for (i = lo; i < (int)pack.meta.n_entries &&
+	     gs_nmatch < WIKI_SEARCH_MAX; i++) {
+		if (wiki_read_entry(&pack, i, &e) != 0)
+			break;
+		if (wiki_read_title(&pack, &e, gs_match_title[gs_nmatch],
+				    WIKI_TITLE_MAX) < 0)
+			break;
+		if (!fold_eq_prefix(gs_match_title[gs_nmatch], q))
+			break;
+		gs_match_idx[gs_nmatch] = i;
+		gs_nmatch++;
+	}
+	if (gs_nmatch == 0)
+		scat(gs_err, "No matches.");
+}
+
+static void game_setup_choose_row(int row)
+{
+	int field = gs_results_field;
+
+	if (row < 0 || row >= gs_nmatch || field < 0)
+		return;
+	if (field == 0) {
+		game_copy_str(gs_start, gs_match_title[row]);
+		gs_start_random = 0;
+		gs_field = 0;
+	} else {
+		game_copy_str(gs_end, gs_match_title[row]);
+		gs_end_random = 0;
+		gs_field = 1;
+	}
+	gs_sel = row;
+	gs_err[0] = '\0';
+	game_setup_draw_field(field);
+	game_setup_draw_hint();
+	game_setup_draw_results();
+	nug_show();
+}
+
+static void game_setup_try_start(void)
+{
+	int se = -1, te = -1;
+	char st[WIKI_TITLE_MAX], tt[WIKI_TITLE_MAX];
+
+	gs_err[0] = '\0';
+	if (!pack_open) {
+		scat(gs_err, "No corpus loaded.");
+		game_setup_draw();
+		return;
+	}
+	if (gs_start_random) {
+		if (game_random_pick(-1, &se, st) < 0) {
+			scat(gs_err, "Could not pick a random start.");
+			game_setup_draw();
+			return;
+		}
+	} else {
+		if (!gs_start[0]) {
+			scat(gs_err, "Enter a start article title.");
+			game_setup_draw();
+			return;
+		}
+		if (game_lookup_title(gs_start, &se, st) < 0) {
+			scat(gs_err, "Start article not found.");
+			game_setup_draw();
+			return;
+		}
+	}
+	if (gs_end_random) {
+		if (game_random_pick(se, &te, tt) < 0) {
+			scat(gs_err, "Could not pick a random end.");
+			game_setup_draw();
+			return;
+		}
+	} else {
+		if (!gs_end[0]) {
+			scat(gs_err, "Enter an end article title.");
+			game_setup_draw();
+			return;
+		}
+		if (game_lookup_title(gs_end, &te, tt) < 0) {
+			scat(gs_err, "End article not found.");
+			game_setup_draw();
+			return;
+		}
+	}
+	if (se == te) {
+		scat(gs_err, "Start and end must be different articles.");
+		game_setup_draw();
+		return;
+	}
+	game_setup_close();
+	if (start_game_round(se, te, st, tt) != 0) {
+		game.active = 0;
+		game_update_menus();
+		set_status("Cannot start Wiki Game");
+		draw_article();
+	}
+}
+
+static int game_setup_click(int x, int y, int clicks)
+{
+	int rw = nug_text_w(NUG_SYSTEM, "Random", 6) + 24;
+	int tw = nug_text_w(NUG_SYSTEM, "Title:", 6) + 24;
+
+	if (y >= GW_BTN_Y && y < GW_BTN_Y + GW_BTN_H) {
+		if (x >= GW_CANCEL_BTN_X && x < GW_CANCEL_BTN_X + GW_BTN_W) {
+			game_setup_close();
+			return 1;
+		}
+		if (x >= GW_START_BTN_X && x < GW_START_BTN_X + GW_BTN_W) {
+			game_setup_try_start();
+			return 1;
+		}
+	}
+	if (gs_results_field >= 0 && x >= 12 && x < GW_W - 12 &&
+	    y >= GW_LIST_Y && y < GW_LIST_Y + GW_RES_ROWS * GW_ROW_H) {
+		int row = gs_top + (y - GW_LIST_Y) / GW_ROW_H;
+
+		if (row >= 0 && row < gs_nmatch) {
+			gs_sel = row;
+			if (clicks >= 2)
+				game_setup_choose_row(row);
+			else {
+				game_setup_draw_results();
+				nug_show();
+			}
+		}
+		return 1;
+	}
+	if (y >= GW_START_ROW_Y && y < GW_START_ROW_Y + 16) {
+		if (x >= GW_RADIO_RAND_X && x < GW_RADIO_RAND_X + rw) {
+			gs_start_random = 1;
+			if (gs_field == 0)
+				gs_field = -1;
+			gs_err[0] = '\0';
+			game_setup_clear_results();
+			game_setup_draw();
+			return 1;
+		}
+		if (x >= GW_RADIO_TITLE_X && x < GW_RADIO_TITLE_X + tw) {
+			gs_start_random = 0;
+			gs_field = 0;
+			gs_err[0] = '\0';
+			game_setup_clear_results();
+			game_setup_draw();
+			return 1;
+		}
+	}
+	if (y >= GW_END_ROW_Y && y < GW_END_ROW_Y + 16) {
+		if (x >= GW_RADIO_RAND_X && x < GW_RADIO_RAND_X + rw) {
+			gs_end_random = 1;
+			if (gs_field == 1)
+				gs_field = -1;
+			gs_err[0] = '\0';
+			game_setup_clear_results();
+			game_setup_draw();
+			return 1;
+		}
+		if (x >= GW_RADIO_TITLE_X && x < GW_RADIO_TITLE_X + tw) {
+			gs_end_random = 0;
+			gs_field = 1;
+			gs_err[0] = '\0';
+			game_setup_clear_results();
+			game_setup_draw();
+			return 1;
+		}
+	}
+	if (x >= 16 && x < GW_W - 16) {
+		if (y >= GW_START_FIELD_Y &&
+		    y < GW_START_FIELD_Y + GW_FIELD_H) {
+			gs_start_random = 0;
+			gs_field = 0;
+			gs_err[0] = '\0';
+			game_setup_clear_results();
+			game_setup_draw();
+			return 1;
+		}
+		if (y >= GW_END_FIELD_Y && y < GW_END_FIELD_Y + GW_FIELD_H) {
+			gs_end_random = 0;
+			gs_field = 1;
+			gs_err[0] = '\0';
+			game_setup_clear_results();
+			game_setup_draw();
+			return 1;
+		}
+	}
+	return 1;
+}
+
+static int game_setup_event(struct nug_event *e)
+{
+	int i, changed = 0, had_results;
+
+	if (gwin < 0 || e->win != gwin)
+		return 0;
+	switch (e->type) {
+	case NUG_CLOSED:
+		game_setup_close();
+		return 1;
+	case NUG_EXPOSE:
+		game_setup_draw();
+		return 1;
+	case NUG_DOWN:
+		return game_setup_click(e->x, e->y, e->clicks);
+	case NUG_KEY:
+		if (e->n <= 0)
+			return 1;
+		if (e->key[0] == 033 && e->n >= 3 && e->key[1] == '[') {
+			if (gs_results_field >= 0 && gs_nmatch > 0) {
+				if (e->key[2] == 'A' && gs_sel > 0) {
+					gs_sel--;
+					if (gs_sel < gs_top)
+						gs_top = gs_sel;
+				} else if (e->key[2] == 'B' &&
+					   gs_sel + 1 < gs_nmatch) {
+					gs_sel++;
+					if (gs_sel >= gs_top + GW_RES_ROWS)
+						gs_top = gs_sel - GW_RES_ROWS + 1;
+				}
+				game_setup_draw_results();
+				nug_show();
+			}
+			return 1;
+		}
+		if (e->key[0] == 033) {
+			if (e->n == 1)
+				game_setup_close();
+			return 1;
+		}
+		had_results = gs_results_field >= 0;
+		for (i = 0; i < e->n; i++) {
+			char c = e->key[i];
+			char *buf;
+			int *is_random;
+
+			if (c == '\r' || c == '\n') {
+				if (changed) {
+					game_setup_draw_field(gs_field);
+					game_setup_draw_hint();
+					if (had_results)
+						game_setup_draw_results();
+					nug_show();
+					changed = 0;
+				}
+				if (gs_field < 0)
+					return 1;
+				if (gs_field == 0) {
+					buf = gs_start;
+					is_random = &gs_start_random;
+				} else {
+					buf = gs_end;
+					is_random = &gs_end_random;
+				}
+				if (*is_random)
+					return 1;
+				if (gs_results_field == gs_field &&
+				    gs_nmatch > 0) {
+					game_setup_choose_row(gs_sel);
+				} else {
+					game_setup_run_search(gs_field);
+					game_setup_draw_hint();
+					game_setup_draw_results();
+					nug_show();
+				}
+				return 1;
+			}
+			if (gs_field == 0) {
+				buf = gs_start;
+				is_random = &gs_start_random;
+			} else if (gs_field == 1) {
+				buf = gs_end;
+				is_random = &gs_end_random;
+			} else {
+				continue;
+			}
+			if (*is_random)
+				continue;
+			if (c == 8 || c == 127) {
+				int len = (int)strlen(buf);
+				if (len > 0) {
+					buf[len - 1] = '\0';
+					changed = 1;
+				}
+			} else if (c >= 32 && c < 127) {
+				int len = (int)strlen(buf);
+				if (len < WIKI_TITLE_MAX - 1) {
+					buf[len++] = c;
+					buf[len] = '\0';
+					changed = 1;
+				}
+			}
+			if (changed && gs_results_field >= 0) {
+				game_setup_clear_results();
+				had_results = 1;
+			}
+			if (changed)
+				gs_err[0] = '\0';
+		}
+		if (changed) {
+			game_setup_draw_field(gs_field);
+			game_setup_draw_hint();
+			if (had_results)
+				game_setup_draw_results();
+			nug_show();
+		}
+		return 1;
+	default:
+		return 1;
+	}
+}
+
+/* Draw the end-of-round stats dialog. */
+static void game_stats_draw(int win, int aw, int ah, int scroll, int rows,
+			    int list_y)
+{
+	char line[WIKI_TITLE_MAX + 32];
+	char tbuf[16], nbuf[16];
+	int x = 16, maxw = aw - 32;
+	int y, r, total = game.path_n + 1;
+	int by = ah - 28;
+	int bx = aw - 16 - 64;
+	int okw = nug_text_w(NUG_SYSTEM, "OK", 2);
+
+	nug_fill(win, 0, 0, aw, ah, NUG_WHITE);
+	game_heading(win, x, 12, "Wiki Game Complete");
+	y = 30;
+	line[0] = '\0';
+	game_format_time(game.elapsed_sec, tbuf);
+	scat(line, "Time: ");
+	scat(line, tbuf);
+	scat(line, "   Clicks: ");
+	fmt_uint(nbuf, (unsigned long)game.clicks);
+	scat(line, nbuf);
+	nug_text(win, x, y, NUG_SYSTEM, NUG_TEXT_BLACK, line, (int)strlen(line));
+
+	y = 44;
+	line[0] = '\0';
+	scat(line, "Target: ");
+	scat(line, game.target_title);
+	r = game_fit_chars(line, maxw);
+	nug_text(win, x, y, NUG_SYSTEM, NUG_TEXT_BLACK, line, r);
+
+	nug_fill(win, x, 62, aw - x, 63, NUG_BLACK);
+	nug_text(win, x, 68, NUG_SYSTEM, NUG_TEXT_BLACK, "Path:", 5);
+
+	for (r = 0; r < rows; r++) {
+		int idx = scroll + r;
+
+		if (idx >= total)
+			break;
+		line[0] = '\0';
+		if (idx == 0) {
+			scat(line, "Start: ");
+			scat(line, game.start_title);
+		} else {
+			fmt_uint(nbuf, (unsigned long)idx);
+			scat(line, nbuf);
+			scat(line, ". ");
+			if (idx - 1 < game.path_n)
+				scat(line, game.path[idx - 1]);
+		}
+		y = list_y + r * 14;
+		nug_text(win, x, y, NUG_SYSTEM, NUG_TEXT_BLACK, line,
+			 game_fit_chars(line, maxw));
+	}
+
+	nug_fill(win, x, by - 8, aw - x, by - 7, NUG_BLACK);
+	if (total > rows)
+		nug_text(win, x, by + 4, NUG_SYSTEM, NUG_TEXT_BLACK,
+			 "Up/Down scroll", 13);
+	nug_fill(win, bx, by, bx + 64, by + 20, NUG_WHITE);
+	nug_frame(win, bx, by, bx + 64, by + 20);
+	nug_frame(win, bx - 1, by - 1, bx + 65, by + 21);
+	nug_text(win, bx + (64 - okw) / 2, by + 4, NUG_SYSTEM,
+		 NUG_TEXT_BLACK, "OK", 2);
+	nug_show();
+}
+
+static void game_show_stats_modal(void)
+{
+	struct nug_event e;
+	int aw = 420, ah = 280;
+	int win, list_y = 82, rows, total, max_scroll, scroll = 0;
+	int by, bx = 0;
+
+	if (aw > nug_screen_w - 12)
+		aw = nug_screen_w - 12;
+	if (aw < 240)
+		aw = 240;
+	if (ah > nug_screen_h - 20)
+		ah = nug_screen_h - 20;
+	if (ah < 180)
+		ah = 180;
+	by = ah - 28;
+	bx = aw - 16 - 64;
+	rows = (by - 10 - list_y) / 14;
+	if (rows < 1)
+		rows = 1;
+	total = game.path_n + 1;
+	max_scroll = total > rows ? total - rows : 0;
+
+	win = nug_window(aw, ah, NUG_REDRAWS, "Wiki Game Stats");
+	if (win < 0)
+		return;
+	game_stats_draw(win, aw, ah, scroll, rows, list_y);
+	for (;;) {
+		if (nug_event(&e, -1) < 0)
+			break;
+		if (e.win != win)
+			continue;
+		switch (e.type) {
+		case NUG_EXPOSE:
+			game_stats_draw(win, aw, ah, scroll, rows, list_y);
+			break;
+		case NUG_DOWN:
+			if (e.x >= bx && e.x < bx + 64 &&
+			    e.y >= by && e.y < by + 20)
+				goto done;
+			break;
+		case NUG_KEY:
+			if (e.n <= 0)
+				break;
+			if (e.key[0] == '\r' || e.key[0] == '\n' ||
+			    e.key[0] == ' ' ||
+			    (e.key[0] == 033 && e.n == 1))
+				goto done;
+			if (e.key[0] == 033 && e.n >= 3 && e.key[1] == '[') {
+				int ns = scroll;
+				if (e.key[2] == 'A')
+					ns--;
+				else if (e.key[2] == 'B')
+					ns++;
+				if (ns < 0)
+					ns = 0;
+				if (ns > max_scroll)
+					ns = max_scroll;
+				if (ns != scroll) {
+					scroll = ns;
+					game_stats_draw(win, aw, ah, scroll,
+							rows, list_y);
+				}
+			}
+			break;
+		case NUG_CLOSED:
+			goto done;
+		default:
+			break;
+		}
+	}
+done:
+	nug_close(win);
+}
+
+static void game_finish(void)
+{
+	if (!game.active || game.finished)
+		return;
+	game.finished = 1;
+	game.elapsed_sec = (int)((now_ms() - game.start_ms) / 1000);
+	if (game.elapsed_sec < 0)
+		game.elapsed_sec = 0;
+	game_show_stats_modal();
+	game.active = 0;
+	game.finished = 0;
+	game.pending_click = 0;
+	game_update_menus();
+	draw_article();
+}
+
+static void game_end_mode(void)
+{
+	if (!game.active)
+		return;
+	game.active = 0;
+	game.finished = 0;
+	game.pending_click = 0;
+	game_update_menus();
+	draw_article();
+}
+
+static void game_redraw_clock(void)
+{
+	int sec;
+
+	if (!game.active || game.finished || art_win < 0)
+		return;
+	sec = (int)((now_ms() - game.start_ms) / 1000);
+	if (sec < 0)
+		sec = 0;
+	if (sec == game.shown_sec)
+		return;
+	game.shown_sec = sec;
+	update_status_text();
+	draw_status_bar(art_win, art_ww, art_wh);
+	nug_show();
+}
+
 static void close_tab_at(int ti)
 {
 	int p, i;
 
+	if (game.active)
+		return;
 	if (ti < 0 || ti >= ntabs)
 		return;
 	(void)scroll_flush_pending();
@@ -1412,6 +2336,8 @@ static void go_back(void)
 	struct art_tab *t;
 	int prev;
 
+	if (game.active)
+		return;
 	(void)scroll_flush_pending();
 	if (pn->tab < 0 || pn->tab >= ntabs) {
 		open_home_tab();
@@ -1443,6 +2369,8 @@ static void go_random(void)
 	uint32_t n;
 	int try, pick = -1;
 
+	if (game.active)
+		return;
 	if (!pack_open) {
 		set_status("Open a corpus first");
 		return;
@@ -1469,6 +2397,8 @@ static void go_random(void)
 
 static void toggle_split(void)
 {
+	if (game.active)
+		return;
 	(void)scroll_flush_pending();
 	if (!split_on) {
 		if (ntabs < 1) {
@@ -1698,14 +2628,14 @@ static int tab_hit_test(int x, int y)
 		if (x < x0 || x >= x0 + tw - 2)
 			continue;
 		/* Close box on the right of the tab */
-		if (x >= x0 + tw - 2 - TAB_CLOSE_W) {
+		if (!game.active && x >= x0 + tw - 2 - TAB_CLOSE_W) {
 			tab_hit_ti = i;
 			return TAB_HIT_CLOSE;
 		}
 		return i;
 	}
 	plus_x = TAB_START_X + ntabs * tw;
-	if (x >= plus_x && x < plus_x + TAB_PLUS_W)
+	if (!game.active && x >= plus_x && x < plus_x + TAB_PLUS_W)
 		return TAB_HIT_PLUS;
 	return TAB_HIT_NONE;
 }
@@ -1746,7 +2676,8 @@ static void draw_art_tab_strip(void)
 		nug_frame(art_win, x, y, x + tw - 2, ART_TAB_H);
 		n = (int)strlen(tabs[i].title);
 		{
-			int maxn = (tw - 8 - TAB_CLOSE_W) / nug_text_w(NUG_SYSTEM, "M", 1);
+			int reserve = game.active ? 8 : (8 + TAB_CLOSE_W);
+			int maxn = (tw - reserve) / nug_text_w(NUG_SYSTEM, "M", 1);
 			if (maxn < 1)
 				maxn = 1;
 			if (n > maxn)
@@ -1755,11 +2686,15 @@ static void draw_art_tab_strip(void)
 		nug_text(art_win, x + 4, y + 3, NUG_SYSTEM, NUG_TEXT_BLACK,
 			 tabs[i].title, n);
 		/* Close "x" */
-		cx = x + tw - 2 - TAB_CLOSE_W + 3;
-		nug_text(art_win, cx, y + 3, NUG_SYSTEM, NUG_TEXT_BLACK, "x", 1);
+		if (!game.active) {
+			cx = x + tw - 2 - TAB_CLOSE_W + 3;
+			nug_text(art_win, cx, y + 3, NUG_SYSTEM,
+				 NUG_TEXT_BLACK, "x", 1);
+		}
 	}
 	plus_x = TAB_START_X + ntabs * tw;
-	nug_fill(art_win, plus_x, y, plus_x + TAB_PLUS_W - 2, ART_TAB_H, NUG_WHITE);
+	nug_fill(art_win, plus_x, y, plus_x + TAB_PLUS_W - 2, ART_TAB_H,
+		 game.active ? NUG_GRAY : NUG_WHITE);
 	nug_frame(art_win, plus_x, y, plus_x + TAB_PLUS_W - 2, ART_TAB_H);
 	nug_text(art_win, plus_x + 4, y + 3, NUG_SYSTEM, NUG_TEXT_BLACK, "+", 1);
 }
@@ -1768,6 +2703,8 @@ static void open_home_tab(void)
 {
 	int ti, pi;
 
+	if (game.active)
+		return;
 	(void)scroll_flush_pending();
 	if (ntabs >= ART_TAB_MAX) {
 		set_status("Too many tabs (max 8)");
@@ -2136,7 +3073,21 @@ static void update_status_text(void)
 	char buf[96], nbuf[16];
 
 	buf[0] = '\0';
-	if (is_home_tab(pn->tab)) {
+	if (game.active) {
+		char tbuf[16];
+		int sec = game.finished ? game.elapsed_sec :
+			(int)((now_ms() - game.start_ms) / 1000);
+		if (sec < 0)
+			sec = 0;
+		game_format_time(sec, tbuf);
+		scat(buf, "Time ");
+		scat(buf, tbuf);
+		scat(buf, "  Clicks ");
+		fmt_uint(nbuf, (unsigned long)game.clicks);
+		scat(buf, nbuf);
+		scat(buf, "  Find: ");
+		scat(buf, game.target_title);
+	} else if (is_home_tab(pn->tab)) {
 		if (main_tab == TAB_SEARCH) {
 			if (searched) {
 				fmt_uint(nbuf, (unsigned long)nmatch);
@@ -3005,6 +3956,8 @@ static void on_click_art(int x, int y, int clicks)
 			return;
 		}
 		if (hit >= 0) {
+			if (game.active)
+				return;
 			tab_drag = hit;
 			focus_pane = 0;
 			if (split_on && panes[1].tab == hit)
@@ -3116,11 +4069,16 @@ static void on_click_art(int x, int y, int clicks)
 		if (wiki_link_title(&pn->art, li, tbuf, sizeof(tbuf)) < 0)
 			return;
 		busy_show("Loading article: ", tbuf);
-		/* Cmd or Option+click opens a new tab; plain click replaces. */
-		if (nug_mods() & (NUG_MOD_CMD | NUG_MOD_LOPTION | NUG_MOD_ROPTION))
+		if (game.active) {
+			game.pending_click = 1;
+			open_title(tbuf, 0, 0);
+			game.pending_click = 0;
+		} else if (nug_mods() &
+			   (NUG_MOD_CMD | NUG_MOD_LOPTION | NUG_MOD_ROPTION)) {
 			open_title(tbuf, 0, 1);
-		else
+		} else {
 			open_title(tbuf, 1, 0);
+		}
 	}
 }
 
@@ -3648,6 +4606,9 @@ static void setup_menus(void)
 	nug_item(m_go, "Back", M_BACK, 'B');
 	nug_item(m_go, "Close Tab", M_CLOSE_TAB, 'W');
 	nug_item(m_go, "Bookmark This Article", M_BOOKMARK, 'D');
+	nug_item(m_go, "-", 0, 0);
+	nug_item(m_go, "Wiki Game...", M_GAME, 'G');
+	nug_item(m_go, "End Wiki Game", M_GAME_END, 0);
 
 	m_view = nug_menu("View");
 	nug_item(m_view, fonts[0].label, M_FONT0, 0);
@@ -3682,6 +4643,8 @@ static void setup_menus(void)
 		"Cmd or Option+click a link: new tab.\n"
 		"Plain link click replaces the current tab.\n"
 		"Delete/Backspace in Bookmarks removes one.\n"
+		"Wiki Game (Go menu): find the target\n"
+		"article using links only; one tab.\n"
 		"Click x on a tab to close it.\n"
 		"Drag tabs to reorder.\n"
 		"Drag the scrollbar thumb to scroll;\n"
@@ -3699,13 +4662,14 @@ static void on_menu(int id)
 		scroll_commit_now();
 	switch (id) {
 	case M_OPEN:
-		menu_open_corpus();
+		if (!game.active)
+			menu_open_corpus();
 		break;
 	case M_BACK:
 		go_back();
 		break;
 	case M_CLOSE_TAB:
-		if (fpane()->tab >= 0)
+		if (!game.active && fpane()->tab >= 0)
 			close_tab_at(fpane()->tab);
 		break;
 	case M_NEW_TAB:
@@ -3719,6 +4683,12 @@ static void on_menu(int id)
 		break;
 	case M_SPLIT:
 		toggle_split();
+		break;
+	case M_GAME:
+		game_setup_open();
+		break;
+	case M_GAME_END:
+		game_end_mode();
 		break;
 	case M_FONT0:
 	case M_FONT1:
@@ -3773,6 +4743,7 @@ int main(void)
 	main_tab = prefs.start_tab;
 
 	setup_menus();
+	game_update_menus();
 	nug_item_check(M_TOC, toc_open);
 	chrome_bot = nug_font_h(NUG_MONO) + 2;
 
@@ -3791,9 +4762,18 @@ int main(void)
 
 		if (art_need_draw && art_got_bounds && !nug_queued())
 			draw_article();
+		game_redraw_clock();
 		if (scroll_any_pending() && sb_drag_pane < 0) {
 			long long rem = scroll_due_ms - now_ms();
 			tmo = rem > 0 ? (int)rem : 0;
+		}
+		if (game.active && !game.finished && art_win >= 0) {
+			long long elapsed = now_ms() - game.start_ms;
+			long long rem = 1000 - (elapsed % 1000);
+			if (rem < 1)
+				rem = 1;
+			if (tmo < 0 || rem < tmo)
+				tmo = (int)rem;
 		}
 		r = nug_event(&e, tmo);
 		if (r < 0)
@@ -3802,6 +4782,7 @@ int main(void)
 			if (scroll_any_pending() && sb_drag_pane < 0 &&
 			    now_ms() >= scroll_due_ms)
 				scroll_commit_now();
+			game_redraw_clock();
 			continue;
 		}
 		if (e.type == NUG_MENU) {
@@ -3810,6 +4791,8 @@ int main(void)
 			on_menu(e.x);
 			continue;
 		}
+		if (game_setup_event(&e))
+			continue;
 		if (settings_event(&e))
 			continue;
 		if (art_win < 0 || e.win != art_win)
@@ -3887,6 +4870,7 @@ done:
 	save_geom_if_dirty();
 	maybe_save_session();
 	busy_end();
+	game_setup_close();
 	settings_close();
 	if (art_win >= 0)
 		nug_close(art_win);
