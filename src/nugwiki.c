@@ -142,11 +142,16 @@ struct toc_item {
 };
 
 static int art_win = -1, bwin = -1, swin = -1, toc_win = -1;
-static int art_ww = 460, art_wh = 290;
-static int toc_ww = 180, toc_wh = 240;
+static int art_x = NUG_POS_AUTO, art_y = NUG_POS_AUTO;
+static int art_ww = ART_W_DEF, art_wh = ART_H_DEF;
+static int toc_x = NUG_POS_AUTO, toc_y = NUG_POS_AUTO;
+static int toc_ww = TOC_W_DEF, toc_wh = TOC_H_DEF;
+static int geom_dirty;
 static struct toc_item toc_items[TOC_MAX_ITEMS];
 static int toc_n;
 static int toc_top;
+static int toc_pin = -1;
+static int toc_pin_line = -1;
 static int toc_sb_drag;
 static int toc_sb_grab;
 static int main_tab = TAB_SEARCH; /* Search vs Bookmarks inside a home tab */
@@ -337,12 +342,45 @@ static int scroll_flush_pending(void)
 	return changed;
 }
 
+static void draw_article(void);
+static void draw_pane_scroll(int pi, int old_top);
+static void draw_home_pane(int pi);
+static void update_status_text(void);
+static void draw_status_bar(int win, int W, int H);
+static void update_art_pointers(void);
+static void draw_toc(void);
+
 static void scroll_commit_now(void)
 {
-	if (scroll_flush_pending()) {
-		draw_article();
-		draw_toc();
+	int old_top[2] = { panes[0].top_line, panes[1].top_line };
+	int old_home = list_top;
+	int p, any = 0;
+
+	if (!scroll_flush_pending())
+		return;
+	if (art_win < 0)
+		return;
+	for (p = 0; p < (split_on ? 2 : 1); p++) {
+		if (is_home_tab(panes[p].tab)) {
+			if (list_top != old_home) {
+				draw_home_pane(p);
+				any = 1;
+			}
+		} else if (panes[p].loaded && panes[p].top_line != old_top[p]) {
+			draw_pane_scroll(p, old_top[p]);
+			any = 1;
+		}
 	}
+	if (!any) {
+		draw_article();
+	} else {
+		update_status_text();
+		draw_status_bar(art_win, art_ww, art_wh);
+		update_art_pointers();
+		nug_show();
+	}
+	if (toc_win >= 0)
+		draw_toc();
 }
 
 /* ---- busy popup ---- */
@@ -573,25 +611,42 @@ static void draw_glyph(unsigned short *bm, int stride_w, int px, int py,
 {
 	const struct font_info *f = &fonts[fi];
 	const unsigned char *glyph;
-	int r, c, on;
+	int r, wi, sh;
 	int bold = (sty & (STY_BOLD | STY_HEADING)) ? 1 : 0;
+	unsigned int mask;
 
+	if (px < 0 || py < 0)
+		return;
 	if (ch < 32 || ch > 126)
 		ch = '?';
 	glyph = f->bits + (ch - 32) * f->h;
+	mask = (0xff00u >> f->w) & 0xffu;
+	wi = px >> 4;
+	sh = px & 15;
 	for (r = 0; r < f->h; r++) {
-		unsigned char row = glyph[r];
-		for (c = 0; c < f->w; c++) {
-			on = (row >> (7 - c)) & 1;
-			if (bold && c + 1 < f->w)
-				on |= (row >> (7 - (c + 1))) & 1;
-			bm_set(bm, stride_w, px + c, py + r, on);
+		unsigned int bits = glyph[r] & mask;
+		unsigned short *rp;
+
+		if (!bits)
+			continue;
+		if (bold)
+			bits |= ((unsigned int)glyph[r] << 1) & mask;
+		rp = &bm[(py + r) * stride_w + wi];
+		if (sh <= 8) {
+			rp[0] |= (unsigned short)((bits << 8) >> sh);
+		} else {
+			rp[0] |= (unsigned short)((bits << 8) >> sh);
+			rp[1] |= (unsigned short)((bits << 8) << (16 - sh));
 		}
 	}
 	if (sty & STY_LINK) {
-		int uy = py + f->h - 1;
-		for (c = 0; c < f->w; c++)
-			bm_set(bm, stride_w, px + c, uy, 1);
+		unsigned short *rp = &bm[(py + f->h - 1) * stride_w + wi];
+		if (sh <= 8) {
+			rp[0] |= (unsigned short)((mask << 8) >> sh);
+		} else {
+			rp[0] |= (unsigned short)((mask << 8) >> sh);
+			rp[1] |= (unsigned short)((mask << 8) << (16 - sh));
+		}
 	}
 }
 
@@ -781,8 +836,6 @@ static void session_capture(struct session_state *s)
 	s->pane0 = panes[0].tab;
 	s->pane1 = panes[1].tab;
 	s->toc_open = toc_win >= 0 ? 1 : 0;
-	s->toc_w = toc_ww;
-	s->toc_h = toc_wh;
 	for (i = 0; i < ntabs; i++) {
 		s->tab[i].entry = tabs[i].entry;
 		s->tab[i].scroll_off = tabs[i].scroll_off;
@@ -1382,13 +1435,25 @@ static int restore_session(void)
 		split_on = 0;
 	update_art_title();
 	draw_article();
-	if (s.toc_w >= 120 && s.toc_h >= 100) {
-		toc_ww = s.toc_w;
-		toc_wh = s.toc_h;
-	}
 	if (s.toc_open)
 		toc_open_win();
 	return 0;
+}
+
+static void save_geom_if_dirty(void)
+{
+	if (!geom_dirty)
+		return;
+	prefs.art_x = art_x;
+	prefs.art_y = art_y;
+	prefs.art_w = art_ww;
+	prefs.art_h = art_wh;
+	prefs.toc_x = toc_x;
+	prefs.toc_y = toc_y;
+	prefs.toc_w = toc_ww;
+	prefs.toc_h = toc_wh;
+	prefs_save(&prefs);
+	geom_dirty = 0;
 }
 
 /* ---- single window ---- */
@@ -1397,7 +1462,8 @@ static void ensure_art_window(void)
 {
 	if (art_win >= 0)
 		return;
-	art_win = nug_window(art_ww, art_wh, NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS, "NugWiki");
+	art_win = nug_window_at(art_x, art_y, art_ww, art_wh,
+				NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS, "NugWiki");
 	if (art_win >= 0)
 		nug_min_size(art_win, 320, 180);
 }
@@ -1700,6 +1766,105 @@ static void draw_pane_content(int pi)
 	if (pi == focus_pane) {
 		nug_frame(art_win, x0, y0, x1, y1);
 	}
+}
+
+/* Incremental scroll redraw for a single article pane: shifts existing
+ * pixels via nug_scroll() and rasterizes only the newly exposed strip. */
+static void draw_pane_scroll(int pi, int old_top)
+{
+	struct art_pane *pn = &panes[pi];
+	int x0, y0, x1, y1, fw, fh, step, text_w, text_h, ox, oy;
+	int dlines, dy_px, strip_y0, strip_h, r_first, r_end, r, i, stride, rows;
+
+	pane_rect(pi, &x0, &y0, &x1, &y1);
+	if (!pn->loaded || is_home_tab(pn->tab)) {
+		draw_pane_content(pi);
+		return;
+	}
+	fw = fonts[cur_font()].w;
+	fh = fonts[cur_font()].h;
+	step = fh + LINE_GAP;
+	rows = pane_rows(pi);
+	text_w = (x1 - x0) - SBW - MX * 2;
+	text_h = (y1 - y0) - MY * 2;
+	ox = x0 + MX;
+	oy = y0 + MY;
+
+	dlines = pn->top_line - old_top;
+	dy_px = dlines * step;
+	if (dlines == 0) {
+		draw_scrollbar_for_pane(pi);
+		return;
+	}
+	if (dy_px >= text_h || -dy_px >= text_h || text_w <= 0 || text_h <= 0) {
+		draw_pane_content(pi);
+		return;
+	}
+
+	nug_scroll(art_win, ox, oy, ox + text_w, oy + text_h, 0, -dy_px);
+	if (dy_px > 0) {
+		/* scrolled down: pixels moved up, draw bottom exposed strip */
+		r_first = (text_h - dy_px) / step;
+		if (r_first < 0)
+			r_first = 0;
+		r_end = rows;
+		strip_y0 = r_first * step;
+		strip_h = text_h - strip_y0;
+	} else {
+		/* scrolled up: pixels moved down, draw top exposed strip */
+		r_first = 0;
+		r_end = -dlines;
+		if (r_end > rows)
+			r_end = rows;
+		strip_y0 = 0;
+		strip_h = -dy_px;
+	}
+	if (strip_h <= 0) {
+		draw_scrollbar_for_pane(pi);
+		return;
+	}
+
+	stride = ensure_page_bm(text_w + 2, strip_h + 2);
+	if (!stride || !page_bm)
+		return;
+	bm_clear(page_bm, stride, strip_h + 2);
+
+	for (r = r_first; r < r_end; r++) {
+		int li = pn->top_line + r;
+		int py = r * step - strip_y0;
+		const struct wrap_line *wl;
+
+		if (li >= pn->lay.nlines || py + fh > strip_h)
+			break;
+		if (py < 0)
+			continue;
+		wl = &pn->lay.lines[li];
+		if (wl->flags & LINE_BLANK)
+			continue;
+		for (i = 0; i < (int)wl->len; i++) {
+			uint32_t idx = wl->off + (uint32_t)i;
+			int px = i * fw;
+			if (px + fw > text_w)
+				break;
+			draw_glyph(page_bm, stride, px, py,
+				   (unsigned char)pn->art.text[idx],
+				   pn->art.style[idx], cur_font());
+		}
+		if (wl->flags & LINE_HEADING) {
+			int x, uy = py + fh;
+			if (uy < strip_h) {
+				for (x = 0; x < (int)wl->len * fw && x < text_w; x++)
+					bm_set(page_bm, stride, x, uy, 1);
+			}
+		}
+	}
+	if (dark_mode()) {
+		int nwords = stride * (strip_h + 2);
+		for (i = 0; i < nwords; i++)
+			page_bm[i] ^= 0xffffu;
+	}
+	nug_bits(art_win, ox, oy + strip_y0, text_w, strip_h, page_bm, NUG_COPY);
+	draw_scrollbar_for_pane(pi);
 }
 
 static void update_status_text(void)
@@ -2727,6 +2892,9 @@ static int toc_active_index(void)
 
 	if (!pn->loaded || toc_n <= 0)
 		return -1;
+	if (toc_pin >= 0 && toc_pin < toc_n && pane_disp_top(pn) == toc_pin_line)
+		return toc_pin;
+	toc_pin = -1;
 	cur_off = layout_offset_for_line(&pn->lay, pane_disp_top(pn));
 	for (i = 0; i < toc_n; i++) {
 		if (toc_items[i].off <= cur_off)
@@ -2784,6 +2952,8 @@ static void toc_rebuild(void)
 
 	toc_n = 0;
 	toc_top = 0;
+	toc_pin = -1;
+	toc_pin_line = -1;
 	toc_sb_drag = 0;
 	if (!pn->loaded || !pn->art.text || !pn->art.style || pn->art.len == 0) {
 		if (toc_win >= 0)
@@ -2930,15 +3100,21 @@ static void draw_toc(void)
 static void toc_jump(int idx)
 {
 	struct art_pane *pn = fpane();
-	int line;
+	int line, was_top, was_active;
 
 	if (!pn->loaded || idx < 0 || idx >= toc_n)
 		return;
 	(void)scroll_flush_pending();
+	was_top = pn->top_line;
+	was_active = toc_active_index();
 	line = layout_line_for_offset(&pn->lay, toc_items[idx].off);
 	pane_scroll_to(focus_pane, line);
-	scroll_commit_now();
-	draw_toc();
+	toc_pin = idx;
+	toc_pin_line = pane_disp_top(pn);
+	if (pn->scroll_pending)
+		scroll_commit_now();
+	else if (was_top != pn->top_line || was_active != idx)
+		draw_toc();
 }
 
 static void toc_open_win(void)
@@ -2951,9 +3127,9 @@ static void toc_open_win(void)
 		toc_ww = 180;
 	if (toc_wh < 100)
 		toc_wh = 240;
-	toc_win = nug_window(toc_ww, toc_wh,
-			     NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS,
-			     "Table of Contents");
+	toc_win = nug_window_at(toc_x, toc_y, toc_ww, toc_wh,
+				NUG_GROW | NUG_OWN_GROW | NUG_REDRAWS,
+				"Table of Contents");
 	if (toc_win < 0)
 		return;
 	nug_min_size(toc_win, 120, 100);
@@ -2985,10 +3161,21 @@ static int toc_event(struct nug_event *e)
 		toc_win = -1;
 		toc_sb_drag = 0;
 		nug_item_check(M_TOC, 0);
+		save_geom_if_dirty();
+		return 1;
+	case NUG_BOUNDS:
+		if (e->x != toc_x || e->y != toc_y || e->x1 != toc_ww || e->y1 != toc_wh) {
+			toc_x = prefs.toc_x = e->x;
+			toc_y = prefs.toc_y = e->y;
+			toc_ww = prefs.toc_w = e->x1;
+			toc_wh = prefs.toc_h = e->y1;
+			geom_dirty = 1;
+		}
 		return 1;
 	case NUG_SIZE:
-		toc_ww = e->x;
-		toc_wh = e->y;
+		toc_ww = prefs.toc_w = e->x;
+		toc_wh = prefs.toc_h = e->y;
+		geom_dirty = 1;
 		toc_clamp_top();
 		draw_toc();
 		return 1;
@@ -3194,6 +3381,14 @@ int main(void)
 
 	srand((unsigned)time(NULL) ^ (unsigned)getpid());
 	prefs_load(&prefs);
+	art_x = prefs.art_x;
+	art_y = prefs.art_y;
+	art_ww = prefs.art_w;
+	art_wh = prefs.art_h;
+	toc_x = prefs.toc_x;
+	toc_y = prefs.toc_y;
+	toc_ww = prefs.toc_w;
+	toc_wh = prefs.toc_h;
 	bm_load(&bms);
 	wiki_pack_init(&pack);
 	wiki_article_init(&panes[0].art);
@@ -3249,14 +3444,26 @@ int main(void)
 		case NUG_CLOSED:
 			art_win = -1;
 			goto done;
+		case NUG_BOUNDS:
+			if (e.x != art_x || e.y != art_y || e.x1 != art_ww || e.y1 != art_wh) {
+				art_x = prefs.art_x = e.x;
+				art_y = prefs.art_y = e.y;
+				art_ww = prefs.art_w = e.x1;
+				art_wh = prefs.art_h = e.y1;
+				geom_dirty = 1;
+			}
+			break;
 		case NUG_SIZE:
-			art_ww = e.x;
-			art_wh = e.y;
+			art_ww = prefs.art_w = e.x;
+			art_wh = prefs.art_h = e.y;
+			geom_dirty = 1;
 			rewrap_all();
 			draw_article();
 			break;
 		case NUG_EXPOSE:
+			nug_clip(art_win, e.x, e.y, e.x1, e.y1);
 			draw_article();
+			nug_clip_off();
 			break;
 		case NUG_KEY:
 			handle_key_art(e.key, e.n);
@@ -3276,6 +3483,7 @@ int main(void)
 	}
 done:
 	(void)scroll_flush_pending();
+	save_geom_if_dirty();
 	maybe_save_session();
 	busy_end();
 	toc_close_win();

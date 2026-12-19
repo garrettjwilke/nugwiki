@@ -113,22 +113,13 @@ int layout_line_for_offset(const struct article_layout *L, uint32_t off)
 		return 0;
 	while (lo <= hi) {
 		int mid = lo + (hi - lo) / 2;
-		uint32_t s = L->lines[mid].off;
-		uint32_t e = s + L->lines[mid].len;
-		if (off < s)
-			hi = mid - 1;
-		else if (off >= e && L->lines[mid].len > 0)
-			lo = mid + 1;
-		else {
+		if (L->lines[mid].off <= off) {
 			ans = mid;
-			break;
+			lo = mid + 1;
+		} else {
+			hi = mid - 1;
 		}
-		ans = mid;
 	}
-	if (ans < 0)
-		ans = 0;
-	if (ans >= L->nlines)
-		ans = L->nlines - 1;
 	return ans;
 }
 

@@ -39,6 +39,20 @@ void prefs_init(struct nugwiki_prefs *p)
 	p->dark_mode = 0;
 	p->link_click = LINK_CLICK_SINGLE;
 	p->save_tabs = 0;
+	p->art_x = PREFS_POS_AUTO;
+	p->art_y = PREFS_POS_AUTO;
+	p->art_w = ART_W_DEF;
+	p->art_h = ART_H_DEF;
+	p->toc_x = PREFS_POS_AUTO;
+	p->toc_y = PREFS_POS_AUTO;
+	p->toc_w = TOC_W_DEF;
+	p->toc_h = TOC_H_DEF;
+}
+
+static void clamp_pos(int *v)
+{
+	if (*v != PREFS_POS_AUTO && (*v < -32 || *v > 720))
+		*v = PREFS_POS_AUTO;
 }
 
 static void clamp(struct nugwiki_prefs *p)
@@ -55,6 +69,18 @@ static void clamp(struct nugwiki_prefs *p)
 	if (p->link_click != LINK_CLICK_DOUBLE)
 		p->link_click = LINK_CLICK_SINGLE;
 	p->save_tabs = p->save_tabs ? 1 : 0;
+	clamp_pos(&p->art_x);
+	clamp_pos(&p->art_y);
+	if (p->art_w < 320 || p->art_w > 720)
+		p->art_w = ART_W_DEF;
+	if (p->art_h < 180 || p->art_h > 480)
+		p->art_h = ART_H_DEF;
+	clamp_pos(&p->toc_x);
+	clamp_pos(&p->toc_y);
+	if (p->toc_w < 120 || p->toc_w > 640)
+		p->toc_w = TOC_W_DEF;
+	if (p->toc_h < 100 || p->toc_h > 480)
+		p->toc_h = TOC_H_DEF;
 }
 
 static int parse_int(const char *s)
@@ -95,6 +121,22 @@ static void parse_buf(struct nugwiki_prefs *p, char *buf)
 			p->link_click = parse_int(line + 11);
 		else if (strncmp(line, "save_tabs=", 10) == 0)
 			p->save_tabs = parse_int(line + 10);
+		else if (strncmp(line, "art_x=", 6) == 0)
+			p->art_x = parse_int(line + 6);
+		else if (strncmp(line, "art_y=", 6) == 0)
+			p->art_y = parse_int(line + 6);
+		else if (strncmp(line, "art_w=", 6) == 0)
+			p->art_w = parse_int(line + 6);
+		else if (strncmp(line, "art_h=", 6) == 0)
+			p->art_h = parse_int(line + 6);
+		else if (strncmp(line, "toc_x=", 6) == 0)
+			p->toc_x = parse_int(line + 6);
+		else if (strncmp(line, "toc_y=", 6) == 0)
+			p->toc_y = parse_int(line + 6);
+		else if (strncmp(line, "toc_w=", 6) == 0)
+			p->toc_w = parse_int(line + 6);
+		else if (strncmp(line, "toc_h=", 6) == 0)
+			p->toc_h = parse_int(line + 6);
 	}
 	clamp(p);
 }
@@ -145,6 +187,18 @@ static int format_prefs(const struct nugwiki_prefs *p, char *buf, int bufsz)
 	w = append_kv(w, buf + bufsz, "dark_mode=", c.dark_mode);
 	w = append_kv(w, buf + bufsz, "link_click=", c.link_click);
 	w = append_kv(w, buf + bufsz, "save_tabs=", c.save_tabs);
+	if (c.art_x != PREFS_POS_AUTO && c.art_y != PREFS_POS_AUTO) {
+		w = append_kv(w, buf + bufsz, "art_x=", c.art_x);
+		w = append_kv(w, buf + bufsz, "art_y=", c.art_y);
+	}
+	w = append_kv(w, buf + bufsz, "art_w=", c.art_w);
+	w = append_kv(w, buf + bufsz, "art_h=", c.art_h);
+	if (c.toc_x != PREFS_POS_AUTO && c.toc_y != PREFS_POS_AUTO) {
+		w = append_kv(w, buf + bufsz, "toc_x=", c.toc_x);
+		w = append_kv(w, buf + bufsz, "toc_y=", c.toc_y);
+	}
+	w = append_kv(w, buf + bufsz, "toc_w=", c.toc_w);
+	w = append_kv(w, buf + bufsz, "toc_h=", c.toc_h);
 	return (int)(w - buf);
 }
 

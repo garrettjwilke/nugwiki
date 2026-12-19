@@ -54,9 +54,7 @@ hda: NugWiki
 	        "mount -t macfat -o ro scsi2 /root/nugwiki 2>/dev/null" \
 	        >> "$$D/etc/rc"; \
 	    fi; \
-	    # Prefer explicit scsi1 for Home if an older rootfs still has auto \
 	    sed -i "s|mount -t macfat auto /root|mount -t macfat scsi1 /root|g" "$$D/etc/rc"; \
-	    # Quiet any older "corpus mounted" boot chatter \
 	    sed -i "/NugWiki corpus mounted/d" "$$D/etc/rc"; \
 	    sed -i "s|mount -t macfat -o ro scsi2 /root/nugwiki 2>/dev/null && echo.*|mount -t macfat -o ro scsi2 /root/nugwiki 2>/dev/null|" "$$D/etc/rc"; \
 	    genromfs -f /floppy/build/romfs.bin -d "$$D" -V macplus; \
