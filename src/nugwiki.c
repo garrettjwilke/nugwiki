@@ -563,7 +563,7 @@ static void try_open_default_corpus(void)
 		    "No NugWiki data mounted at:\n"
 		    "/root/nugwiki\n"
 		    "\n"
-		    "Check your SD card for HD20_nugwiki.hda");
+		    "Check your SD card for HD30_nugwiki.hda");
 }
 
 static void run_search(void)

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prepare nugwiki/data for packing onto HD20.
+# Prepare nugwiki/data for packing onto HD30.
 #
 # Usage:
 #   ./scripts/setup-data.sh                      # use existing data/, or pack default dump

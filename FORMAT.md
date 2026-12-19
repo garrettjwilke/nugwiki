@@ -1,7 +1,7 @@
 # NugWiki pack format (v1)
 
 Little-endian throughout. Corpus directory at runtime is `/root/nugwiki/`
-(BlueSCSI `HD20_nugwiki.hda` mounted RO on scsi2; files live at the image
+(BlueSCSI `HD30_nugwiki.hda` mounted RO on scsi3; files live at the image
 root). Prefs stay on Home (`HD10` → `/root/.config/nugwiki/`).
 
 | File / path | Role |
