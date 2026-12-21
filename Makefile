@@ -14,7 +14,7 @@ CORE_SRCS := src/wiki.c src/layout.c src/prefs.c src/bookmarks.c src/session.c
 APP_SRCS  := src/nugwiki.c $(CORE_SRCS)
 APP_HDRS  := src/wiki.h src/layout.h src/prefs.h src/bookmarks.h src/session.h
 
-.PHONY: all radius app 68000 hda test pack-fixture pack-data pack-hda pack-fixture-hda shrink-home lookup clean
+.PHONY: all radius app 68000 68020 both hda test pack-fixture pack-data pack-hda pack-fixture-hda shrink-home lookup clean
 
 # Default: Radius binary + rebuild HD00 with NugWiki in romfs + Applications
 all: hda
@@ -72,7 +72,9 @@ hda: NugWiki
 	ls -lh "$(HDA_OUT)" "$(HD20)"
 	@echo "NugWiki installed into $(HDA_OUT) (/usr/bin/nugwiki) and $(HD20) (/apps/NugWiki)"
 
-68000: $(APP_SRCS) $(APP_HDRS)
+68000: NugWiki-68000
+
+NugWiki-68000: $(APP_SRCS) $(APP_HDRS)
 	docker run --rm -v macplus-xtools:/home/build/x-tools -v macplus-work:/home/build/work \
 	  -v "$(abspath $(NUGGET_DIR))/userland":/userland:ro \
 	  -v "$(SRC_VOL)":/src:ro \
@@ -82,8 +84,13 @@ hda: NugWiki
 	  macplus-build bash -c '\
 	    set -e; \
 	    mkdir -p /tmp/inc && /userland/nugdesk-fonts.sh /tmp/inc; \
-	    /userland/nugapp/build-app.sh /app/NugWiki $(addprefix /app/,$(APP_SRCS))'
-	ls -l NugWiki
+	    /userland/nugapp/build-app.sh /app/NugWiki-68000 $(addprefix /app/,$(APP_SRCS))'
+	ls -l NugWiki-68000
+
+68020: NugWiki
+	cp -f NugWiki NugWiki-68020
+
+both: 68000 68020
 
 pack-fixture:
 	rm -rf "$(FIXTURE_OUT)"
