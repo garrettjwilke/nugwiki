@@ -4,7 +4,7 @@ PY          := $(if $(wildcard $(NUGGET_DIR)/.venv/bin/python3),$(abspath $(NUGG
 HDA_OUT     := $(abspath $(NUGGET_DIR))/floppy/HD00_nugget_linux_radius.hda
 APPS_DIR    := $(abspath $(NUGGET_DIR))/floppy/build/apps/Applications
 HD10        ?= $(abspath $(CURDIR)/../HD10_home_directory.hda)
-HD20        ?= $(abspath $(CURDIR)/../HD20_apps.hda)
+HD20        ?= $(abspath $(CURDIR)/../HD20_apps_68020.hda)
 HD30        ?= $(abspath $(CURDIR)/../HD30_nugwiki.hda)
 DUMP        ?= ../simplewiki-latest-pages-articles.xml.bz2
 DATA        ?= $(abspath $(CURDIR)/data)
@@ -12,7 +12,8 @@ FIXTURE_OUT ?= /tmp/nugwiki_fixture
 
 CORE_SRCS := src/wiki.c src/layout.c src/prefs.c src/bookmarks.c src/session.c
 APP_SRCS  := src/nugwiki.c $(CORE_SRCS)
-APP_HDRS  := src/wiki.h src/layout.h src/prefs.h src/bookmarks.h src/session.h
+APP_HDRS  := src/wiki.h src/layout.h src/prefs.h src/bookmarks.h src/session.h \
+             $(NUGGET_DIR)/userland/nugapp/nugapp.c $(NUGGET_DIR)/userland/nugapp/nugapp.h $(NUGGET_DIR)/userland/nugapp/nugproto.h
 
 .PHONY: all radius app 68000 68020 both hda test pack-fixture pack-data pack-hda pack-fixture-hda shrink-home lookup clean
 
