@@ -2630,93 +2630,69 @@ static void ensure_art_window(void)
 #define TAB_CLOSE_W 14
 #define TAB_PLUS_W  18
 
+static struct nug_tabbar art_tb;
+
+static void art_tb_sync(void)
+{
+	if (art_tb.h == 0) {
+		nug_tabs_init(&art_tb, 0, TAB_START_X);
+		art_tb.h = ART_TAB_H;
+		art_tb.close_w = TAB_CLOSE_W;
+		art_tb.plus_w = TAB_PLUS_W;
+	}
+	art_tb.allow_close = !game.active;
+	art_tb.allow_plus = !game.active;
+}
+
+static const char *art_tab_label_cb(int idx, void *ctx)
+{
+	(void)ctx;
+	return (idx >= 0 && idx < ntabs) ? tabs[idx].title : "";
+}
+
 static int tab_width(void)
 {
-	int avail = art_ww - TAB_START_X - TAB_PLUS_W - 8;
-	int w = avail / (ntabs > 0 ? ntabs : 1);
-	if (w > 120)
-		w = 120;
-	if (w < 48)
-		w = 48;
-	return w;
+	art_tb_sync();
+	return nug_tabs_width(&art_tb, art_ww, ntabs);
 }
 
 /* Returns TAB_HIT_* or tab index (>=0). Sets tab_hit_ti for CLOSE. */
 static int tab_hit_test(int x, int y)
 {
-	int tw, i, x0, plus_x;
+	int ti = -1, hit;
 
 	tab_hit_ti = -1;
 	if (y < 0 || y >= ART_TAB_H || ntabs <= 0)
 		return TAB_HIT_NONE;
 	if (x >= 4 && x < 4 + TAB_TOC_W - 2)
 		return TAB_HIT_TOC;
-	tw = tab_width();
-	for (i = 0; i < ntabs; i++) {
-		x0 = TAB_START_X + i * tw;
-		if (x < x0 || x >= x0 + tw - 2)
-			continue;
-		/* Close box on the right of the tab */
-		if (!game.active && x >= x0 + tw - 2 - TAB_CLOSE_W) {
-			tab_hit_ti = i;
-			return TAB_HIT_CLOSE;
-		}
-		return i;
+	art_tb_sync();
+	hit = nug_tabs_hit(&art_tb, art_ww, ntabs, x, y, &ti);
+	if (hit == NUG_TAB_CLOSE) {
+		tab_hit_ti = ti;
+		return TAB_HIT_CLOSE;
 	}
-	plus_x = TAB_START_X + ntabs * tw;
-	if (!game.active && x >= plus_x && x < plus_x + TAB_PLUS_W)
+	if (hit == NUG_TAB_SELECT)
+		return ti;
+	if (hit == NUG_TAB_PLUS)
 		return TAB_HIT_PLUS;
 	return TAB_HIT_NONE;
 }
 
 static void draw_art_tab_strip(void)
 {
-	int i, tw, x, y = 2, h = ART_TAB_H - 4, plus_x;
 	int active0 = panes[0].tab;
 	int active1 = split_on ? panes[1].tab : -1;
 
 	if (ntabs <= 0)
 		return;
-	tw = tab_width();
-	nug_fill(art_win, 0, 0, art_ww, ART_TAB_H, NUG_WHITE);
-	nug_fill(art_win, 0, ART_TAB_H - 1, art_ww, ART_TAB_H, NUG_BLACK);
+	art_tb_sync();
+	nug_tabs_draw(art_win, &art_tb, art_ww, ntabs, active0, active1,
+		      art_tab_label_cb, NULL);
 
 	/* Left-side TOC sidebar toggle button ('<' / '>') via shared SDK */
 	toc_sync_sb();
-	nug_sb_draw_toggle(art_win, &toc_sb, 4, y, TAB_TOC_W - 2, ART_TAB_H - y);
-
-	for (i = 0; i < ntabs; i++) {
-		int active = (i == active0 || i == active1);
-		int n, cx;
-		x = TAB_START_X + i * tw;
-		if (active)
-			nug_fill(art_win, x, y, x + tw - 2, ART_TAB_H, NUG_WHITE);
-		else
-			nug_fill(art_win, x, y, x + tw - 2, y + h, NUG_GRAY);
-		nug_frame(art_win, x, y, x + tw - 2, ART_TAB_H);
-		n = (int)strlen(tabs[i].title);
-		{
-			int reserve = game.active ? 8 : (8 + TAB_CLOSE_W);
-			int maxn = (tw - reserve) / nug_text_w(NUG_SYSTEM, "M", 1);
-			if (maxn < 1)
-				maxn = 1;
-			if (n > maxn)
-				n = maxn;
-		}
-		nug_text(art_win, x + 4, y + 3, NUG_SYSTEM, NUG_TEXT_BLACK,
-			 tabs[i].title, n);
-		/* Close "x" */
-		if (!game.active) {
-			cx = x + tw - 2 - TAB_CLOSE_W + 3;
-			nug_text(art_win, cx, y + 3, NUG_SYSTEM,
-				 NUG_TEXT_BLACK, "x", 1);
-		}
-	}
-	plus_x = TAB_START_X + ntabs * tw;
-	nug_fill(art_win, plus_x, y, plus_x + TAB_PLUS_W - 2, ART_TAB_H,
-		 game.active ? NUG_GRAY : NUG_WHITE);
-	nug_frame(art_win, plus_x, y, plus_x + TAB_PLUS_W - 2, ART_TAB_H);
-	nug_text(art_win, plus_x + 4, y + 3, NUG_SYSTEM, NUG_TEXT_BLACK, "+", 1);
+	nug_sb_draw_toggle(art_win, &toc_sb, 4, 2, TAB_TOC_W - 2, ART_TAB_H - 2);
 }
 
 static void open_home_tab(void)
