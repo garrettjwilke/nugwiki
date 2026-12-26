@@ -1,34 +1,71 @@
 #include "prefs.h"
 
+#include <crisp_config.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "nugapp.h"
+static char g_cfg_dir[192];
+static char g_cfg_prefs[208];
+static char g_cfg_tmp[216];
 
-#define CFG_ROOT   "/root/.config"
-#define CFG_DIR    "/root/.config/nugwiki"
-#define CFG_PREFS  "/root/.config/nugwiki/prefs"
-#define CFG_TMP    "/root/.config/nugwiki/prefs.tmp"
-#define PREFS_TMP  "/tmp/.nugwiki-prefs"
-#define PREFS_HFS  "@0:NugPrefs:nugwiki Prefs"
+static const char *home_dir(void)
+{
+	const char *h = getenv("HOME");
+	if (h && h[0])
+		return h;
+	return "/home";
+}
+
+int prefs_cfg_file(char *out, int cap, const char *leaf)
+{
+	if (!out || cap < 8 || !leaf)
+		return -1;
+	if (crisp_config_app_path("crisp-wiki", leaf, out, (size_t)cap) != 0) {
+		snprintf(out, (size_t)cap, "%s/.config/crisp-wiki/%s", home_dir(), leaf);
+		return 0;
+	}
+	return 0;
+}
+
+int prefs_cfg_file_legacy(char *out, int cap, const char *leaf)
+{
+	if (!out || cap < 8 || !leaf)
+		return -1;
+	if (crisp_config_app_path("nugwiki", leaf, out, (size_t)cap) != 0) {
+		snprintf(out, (size_t)cap, "%s/.config/nugwiki/%s", home_dir(), leaf);
+		return 0;
+	}
+	return 0;
+}
+
+static void refresh_paths(void)
+{
+	if (crisp_config_app_path("crisp-wiki", "", g_cfg_dir, sizeof(g_cfg_dir)) != 0)
+		snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s/.config/crisp-wiki", home_dir());
+	prefs_cfg_file(g_cfg_prefs, (int)sizeof(g_cfg_prefs), "prefs");
+	prefs_cfg_file(g_cfg_tmp, (int)sizeof(g_cfg_tmp), "prefs.tmp");
+}
 
 int prefs_home_ok(void)
 {
-	struct stat sr, sh;
+	struct stat st;
+	char cfg[192];
 
-	return stat("/", &sr) == 0 && stat("/root", &sh) == 0 &&
-	       sr.st_dev != sh.st_dev && access("/root", W_OK) == 0;
+	snprintf(cfg, sizeof(cfg), "%s", home_dir());
+	return stat(cfg, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 void prefs_cfg_dir(void)
 {
 	if (!prefs_home_ok())
 		return;
-	mkdir(CFG_ROOT, 0755);
-	mkdir(CFG_DIR, 0755);
+	refresh_paths();
+	crisp_config_mkdirs(g_cfg_dir);
+	mkdir(g_cfg_dir, 0755);
 }
 
 void prefs_init(struct nugwiki_prefs *p)
@@ -43,11 +80,14 @@ void prefs_init(struct nugwiki_prefs *p)
 	p->toc_open = 0;
 	p->toc_side = TOC_SIDE_LEFT;
 	p->toc_w = TOC_W_DEF;
+	p->toc_tab = 0;
 	p->art_x = PREFS_POS_AUTO;
 	p->art_y = PREFS_POS_AUTO;
 	p->art_w = ART_W_DEF;
 	p->art_h = ART_H_DEF;
 	p->art_max = 0;
+	p->body_font[0] = '\0';
+	p->head_font[0] = '\0';
 }
 
 static void clamp_pos(int *v)
@@ -76,6 +116,10 @@ static void clamp(struct nugwiki_prefs *p)
 		p->toc_side = TOC_SIDE_LEFT;
 	if (p->toc_w < TOC_W_MIN || p->toc_w > TOC_W_MAX)
 		p->toc_w = TOC_W_DEF;
+	if (p->toc_tab != 1)
+		p->toc_tab = 0;
+	p->body_font[sizeof(p->body_font) - 1] = '\0';
+	p->head_font[sizeof(p->head_font) - 1] = '\0';
 	clamp_pos(&p->art_x);
 	clamp_pos(&p->art_y);
 	if (p->art_w < 320 || p->art_w > 720)
@@ -131,6 +175,15 @@ static void parse_buf(struct nugwiki_prefs *p, char *buf)
 			p->toc_side = parse_int(line + 9);
 		else if (strncmp(line, "toc_w=", 6) == 0)
 			p->toc_w = parse_int(line + 6);
+		else if (strncmp(line, "toc_tab=", 8) == 0)
+			p->toc_tab = parse_int(line + 8);
+		else if (strncmp(line, "body_font=", 10) == 0) {
+			strncpy(p->body_font, line + 10, sizeof(p->body_font) - 1);
+			p->body_font[sizeof(p->body_font) - 1] = '\0';
+		} else if (strncmp(line, "head_font=", 10) == 0) {
+			strncpy(p->head_font, line + 10, sizeof(p->head_font) - 1);
+			p->head_font[sizeof(p->head_font) - 1] = '\0';
+		}
 		else if (strncmp(line, "art_x=", 6) == 0)
 			p->art_x = parse_int(line + 6);
 		else if (strncmp(line, "art_y=", 6) == 0)
@@ -195,6 +248,13 @@ static int format_prefs(const struct nugwiki_prefs *p, char *buf, int bufsz)
 	w = append_kv(w, buf + bufsz, "toc_open=", c.toc_open);
 	w = append_kv(w, buf + bufsz, "toc_side=", c.toc_side);
 	w = append_kv(w, buf + bufsz, "toc_w=", c.toc_w);
+	w = append_kv(w, buf + bufsz, "toc_tab=", c.toc_tab);
+	if (c.body_font[0] && w < buf + bufsz - 48) {
+		w += snprintf(w, (size_t)(buf + bufsz - w), "body_font=%s\n", c.body_font);
+	}
+	if (c.head_font[0] && w < buf + bufsz - 48) {
+		w += snprintf(w, (size_t)(buf + bufsz - w), "head_font=%s\n", c.head_font);
+	}
 	if (c.art_x != PREFS_POS_AUTO && c.art_y != PREFS_POS_AUTO) {
 		w = append_kv(w, buf + bufsz, "art_x=", c.art_x);
 		w = append_kv(w, buf + bufsz, "art_y=", c.art_y);
@@ -218,111 +278,53 @@ static int write_all(int fd, const char *buf, int n)
 	return 0;
 }
 
-/* Write prefs. durable=1 does fsync (Settings / quit only — never on a hot path). */
-static int save_linux(const char *buf, int n, int durable)
-{
-	int fd;
-
-	prefs_cfg_dir();
-	fd = open(CFG_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0)
-		return -1;
-	if (write_all(fd, buf, n) < 0) {
-		close(fd);
-		unlink(CFG_TMP);
-		return -1;
-	}
-	if (durable)
-		fsync(fd);
-	close(fd);
-	if (rename(CFG_TMP, CFG_PREFS) < 0) {
-		unlink(CFG_TMP);
-		return -1;
-	}
-	return 0;
-}
-
-static int save_hfs(const char *buf, int n)
-{
-	int fd;
-
-	fd = open(PREFS_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0)
-		return -1;
-	if (write_all(fd, buf, n) < 0) {
-		close(fd);
-		unlink(PREFS_TMP);
-		return -1;
-	}
-	close(fd);
-	nug_disk("k\t@0:NugPrefs", NULL, NULL);
-	nug_disk("x\t" PREFS_HFS, NULL, NULL);
-	if (nug_disk("c\t" PREFS_TMP "\t" PREFS_HFS, NULL, NULL) < 0) {
-		unlink(PREFS_TMP);
-		return -1;
-	}
-	nug_disk("f\t@0", NULL, NULL);
-	unlink(PREFS_TMP);
-	return 0;
-}
-
-static void load_hfs(struct nugwiki_prefs *p)
-{
-	char buf[512];
-	int fd, n = 0;
-
-	unlink(PREFS_TMP);
-	if (nug_disk("c\t" PREFS_HFS "\t" PREFS_TMP, NULL, NULL) < 0)
-		return;
-	fd = open(PREFS_TMP, O_RDONLY);
-	if (fd >= 0) {
-		n = (int)read(fd, buf, sizeof(buf) - 1);
-		close(fd);
-	}
-	unlink(PREFS_TMP);
-	if (n < 0)
-		n = 0;
-	buf[n] = '\0';
-	if (n > 0)
-		parse_buf(p, buf);
-}
-
 void prefs_load(struct nugwiki_prefs *p)
 {
-	char buf[512];
+	char buf[768];
 	int fd, n;
 
 	prefs_init(p);
-	if (prefs_home_ok()) {
-		fd = open(CFG_PREFS, O_RDONLY);
-		if (fd >= 0) {
-			n = (int)read(fd, buf, sizeof(buf) - 1);
-			close(fd);
-			if (n < 0)
-				n = 0;
-			buf[n] = '\0';
-			parse_buf(p, buf);
-			return;
-		}
-		/* First run on Home: migrate from apps-disk NugPrefs. */
-		load_hfs(p);
-		if (p->save_tabs || p->scroll_lines != SCROLL_LINES_DEF ||
-		    p->font != 1 || p->dark_mode ||
-		    p->start_tab != START_TAB_SEARCH ||
-		    p->link_click != LINK_CLICK_SINGLE)
-			prefs_save(p);
+	refresh_paths();
+	if (!prefs_home_ok())
 		return;
+	fd = open(g_cfg_prefs, O_RDONLY);
+	if (fd < 0) {
+		char legacy[208];
+		prefs_cfg_file_legacy(legacy, (int)sizeof(legacy), "prefs");
+		fd = open(legacy, O_RDONLY);
+		if (fd < 0)
+			return;
 	}
-	load_hfs(p);
+	n = (int)read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n < 0)
+		n = 0;
+	buf[n] = '\0';
+	parse_buf(p, buf);
 }
 
 int prefs_save(const struct nugwiki_prefs *p)
 {
-	char buf[320];
-	int n;
+	char buf[512];
+	int n, fd;
 
+	if (!prefs_home_ok())
+		return -1;
+	prefs_cfg_dir();
+	refresh_paths();
 	n = format_prefs(p, buf, (int)sizeof(buf));
-	if (prefs_home_ok())
-		return save_linux(buf, n, 1);
-	return save_hfs(buf, n);
+	fd = open(g_cfg_tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		return -1;
+	if (write_all(fd, buf, n) < 0) {
+		close(fd);
+		unlink(g_cfg_tmp);
+		return -1;
+	}
+	close(fd);
+	if (rename(g_cfg_tmp, g_cfg_prefs) < 0) {
+		unlink(g_cfg_tmp);
+		return -1;
+	}
+	return 0;
 }

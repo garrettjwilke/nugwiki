@@ -6,15 +6,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "nugapp.h"
+#define SESS_BUF 8192
 
-#define CFG_SESSION "/root/.config/nugwiki/session"
-#define CFG_TMP     "/root/.config/nugwiki/session.tmp"
-#define SESS_TMP    "/tmp/.nugwiki-session"
-#define SESS_HFS    "@0:NugPrefs:nugwiki Session"
-#define SESS_BUF    8192
-
-/* Large shared I/O buffer kept in BSS, not on the app's small stack. */
 static char sess_buf[SESS_BUF];
 
 void session_clear(struct session_state *s)
@@ -81,7 +74,7 @@ static int parse_buf(struct session_state *s, char *buf)
 		else if (strncmp(line, "toc_open=", 9) == 0)
 			parse_int(line + 9, &s->toc_open);
 		else if (strncmp(line, "toc_w=", 6) == 0 || strncmp(line, "toc_h=", 6) == 0)
-			; /* legacy keys now stored in prefs */
+			;
 		else if (line[0] == 'e' && line[1] >= '0' && line[1] <= '7' &&
 			 line[2] == '=') {
 			ti = line[1] - '0';
@@ -135,68 +128,41 @@ static int parse_buf(struct session_state *s, char *buf)
 	return s->ntabs > 0 ? 0 : -1;
 }
 
-static void load_hfs(struct session_state *s, int *ok)
-{
-	char *buf = sess_buf;
-	int fd, n = 0;
-
-	*ok = -1;
-	unlink(SESS_TMP);
-	if (nug_disk("c\t" SESS_HFS "\t" SESS_TMP, NULL, NULL) < 0)
-		return;
-	fd = open(SESS_TMP, O_RDONLY);
-	if (fd >= 0) {
-		n = (int)read(fd, buf, sizeof(sess_buf) - 1);
-		close(fd);
-	}
-	unlink(SESS_TMP);
-	if (n < 0)
-		n = 0;
-	buf[n] = '\0';
-	if (n > 0)
-		*ok = parse_buf(s, buf);
-}
-
 void session_remove(void)
 {
-	if (prefs_home_ok()) {
-		unlink(CFG_SESSION);
+	char path[216];
+	if (!prefs_home_ok())
 		return;
-	}
-	/* Best-effort clear of apps-disk copy; no flush here (Settings
-	 * already flushed prefs if Home was unavailable). */
-	nug_disk("x\t" SESS_HFS, NULL, NULL);
+	prefs_cfg_file(path, (int)sizeof(path), "session");
+	unlink(path);
 }
 
 int session_load(struct session_state *s)
 {
-	char *buf = sess_buf;
+	char path[216];
 	int fd, n, ok = -1;
 
 	session_clear(s);
-	if (prefs_home_ok()) {
-		fd = open(CFG_SESSION, O_RDONLY);
-		if (fd >= 0) {
-			n = (int)read(fd, buf, sizeof(sess_buf) - 1);
-			close(fd);
-			if (n < 0)
-				n = 0;
-			buf[n] = '\0';
-			ok = parse_buf(s, buf);
-			if (ok == 0)
-				return 0;
-			session_clear(s);
-		}
-		load_hfs(s, &ok);
-		if (ok == 0) {
-			/* Copy onto Home without a heavy flush. */
-			session_save(s);
-			return 0;
-		}
+	if (!prefs_home_ok())
 		return -1;
+	prefs_cfg_file(path, (int)sizeof(path), "session");
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		prefs_cfg_file_legacy(path, (int)sizeof(path), "session");
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			return -1;
 	}
-	load_hfs(s, &ok);
-	return ok;
+	n = (int)read(fd, sess_buf, sizeof(sess_buf) - 1);
+	close(fd);
+	if (n < 0)
+		n = 0;
+	sess_buf[n] = '\0';
+	ok = parse_buf(s, sess_buf);
+	if (ok == 0)
+		return 0;
+	session_clear(s);
+	return -1;
 }
 
 static char *put_str(char *dst, char *end, const char *s)
@@ -317,63 +283,31 @@ static int write_all(int fd, const char *buf, int n)
 	return 0;
 }
 
-static int save_linux(const char *buf, int n, int durable)
-{
-	int fd;
-
-	prefs_cfg_dir();
-	fd = open(CFG_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0)
-		return -1;
-	if (write_all(fd, buf, n) < 0) {
-		close(fd);
-		unlink(CFG_TMP);
-		return -1;
-	}
-	if (durable)
-		fsync(fd);
-	close(fd);
-	if (rename(CFG_TMP, CFG_SESSION) < 0) {
-		unlink(CFG_TMP);
-		return -1;
-	}
-	return 0;
-}
-
-static int save_hfs(const char *buf, int n)
-{
-	int fd;
-
-	fd = open(SESS_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0)
-		return -1;
-	if (write_all(fd, buf, n) < 0) {
-		close(fd);
-		unlink(SESS_TMP);
-		return -1;
-	}
-	close(fd);
-	nug_disk("k\t@0:NugPrefs", NULL, NULL);
-	nug_disk("x\t" SESS_HFS, NULL, NULL);
-	if (nug_disk("c\t" SESS_TMP "\t" SESS_HFS, NULL, NULL) < 0) {
-		unlink(SESS_TMP);
-		return -1;
-	}
-	nug_disk("f\t@0", NULL, NULL);
-	unlink(SESS_TMP);
-	return 0;
-}
-
 int session_save(const struct session_state *s)
 {
-	char *buf = sess_buf;
-	int n;
+	char path[216], tmp[224];
+	int n, fd;
 
-	n = format_session(s, buf, (int)sizeof(sess_buf));
+	if (!prefs_home_ok())
+		return -1;
+	prefs_cfg_dir();
+	prefs_cfg_file(path, (int)sizeof(path), "session");
+	prefs_cfg_file(tmp, (int)sizeof(tmp), "session.tmp");
+	n = format_session(s, sess_buf, (int)sizeof(sess_buf));
 	if (n <= 0 || n >= (int)sizeof(sess_buf) - 1)
 		return -1;
-	/* Quit / Settings only call this — fsync Home, or flush apps disk. */
-	if (prefs_home_ok())
-		return save_linux(buf, n, 1);
-	return save_hfs(buf, n);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		return -1;
+	if (write_all(fd, sess_buf, n) < 0) {
+		close(fd);
+		unlink(tmp);
+		return -1;
+	}
+	close(fd);
+	if (rename(tmp, path) < 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
 }

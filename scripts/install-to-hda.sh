@@ -4,15 +4,15 @@
 # Usage:
 #   ./scripts/install-to-hda.sh [CORPUS_DIR] [PATH_TO_HD30.hda]
 #
-# Default corpus: ../data (from setup-data.sh). Default image: ../../HD30_nugwiki.hda
+# Default corpus: ../data (from setup-data.sh). Default image: ../../../build/HD30_nugwiki.hda
 # (or HDD_IMG / HD30). Creates or replaces the image sized to fit the corpus.
 # Corpus files go at the image root so that
-# `mount -t macfat -o ro scsi3 /root/nugwiki` yields /root/nugwiki/wiki.meta etc.
+# Crisp mounts SCSI 3 at /wiki and NugWiki opens /wiki/wiki.meta.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 CORPUS="${1:-${NUGWIKI_DATA:-$REPO/data}}"
-IMG="${2:-${HDD_IMG:-${HD30:-$REPO/../HD30_nugwiki.hda}}}"
+IMG="${2:-${HDD_IMG:-${HD30:-$REPO/../../build/HD30_nugwiki.hda}}}"
 VOLNAME="${NUGWIKI_VOLNAME:-NUGWIKI}"
 
 if [ ! -d "$CORPUS" ]; then
@@ -84,9 +84,39 @@ create_image() {
 	rm -f "$tmp"
 	dd if=/dev/zero of="$tmp" bs=1048576 count="$size_mb" status=none
 	new_dev=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$tmp" | awk 'NR==1 {print $1}')
-	# Prefer 64 KiB clusters when diskutil allows (shortens FAT chain walks).
+	# MBR + FAT32, then reformat with the largest legal cluster size so
+	# NugWiki index seeks stay short even before the kernel cluster map.
 	if ! diskutil eraseDisk FAT32 "$VOLNAME" MBRFormat "$new_dev" >/dev/null 2>&1; then
 		echo "Error: diskutil eraseDisk failed for $new_dev" >&2
+		hdiutil detach "$new_dev" >/dev/null 2>&1 || true
+		rm -f "$tmp"
+		exit 1
+	fi
+	diskutil unmountDisk "$new_dev" >/dev/null 2>&1 || true
+	local slice="${new_dev}s1"
+	local part_secs spc clusters formatted
+	# Image size in 512-byte sectors, minus a little MBR slack.
+	part_secs=$((size_mb * 2048 - 64))
+	spc=128
+	while [ "$spc" -gt 1 ]; do
+		clusters=$((part_secs / spc))
+		# FAT32 needs 65525 clusters; leave slack for reserved/FAT sectors.
+		if [ "$clusters" -ge 70000 ]; then
+			break
+		fi
+		spc=$((spc / 2))
+	done
+	formatted=0
+	while [ "$spc" -ge 1 ]; do
+		echo "FAT32 cluster size: $((spc * 512)) bytes (${spc} sectors)"
+		if newfs_msdos -F 32 -c "$spc" -v "$VOLNAME" "$slice" >/dev/null; then
+			formatted=1
+			break
+		fi
+		spc=$((spc / 2))
+	done
+	if [ "$formatted" -ne 1 ]; then
+		echo "Error: newfs_msdos failed for $slice" >&2
 		hdiutil detach "$new_dev" >/dev/null 2>&1 || true
 		rm -f "$tmp"
 		exit 1
@@ -145,5 +175,5 @@ if [ -d "$MNT/a" ]; then
 	echo "Shard dirs under a/: $(find "$MNT/a" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
 fi
 df -h "$MNT"
-echo "Done — place as HD30_nugwiki.hda on the BlueSCSI SD card;"
-echo "        nugget-linux mounts scsi3 RO at /root/nugwiki."
+echo "Done — attach as HD30_nugwiki.hda on SCSI ID 3;"
+echo "        the crisp OS mounts /dev/sd3 at /wiki."

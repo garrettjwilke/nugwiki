@@ -6,14 +6,6 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "nugapp.h"
-
-#define CFG_BM    "/root/.config/nugwiki/bookmarks"
-#define CFG_TMP   "/root/.config/nugwiki/bookmarks.tmp"
-#define BM_TMP    "/tmp/.nugwiki-bm"
-#define BM_HFS    "@0:NugPrefs:nugwiki Bookmarks"
-
-/* Large shared I/O buffer kept in BSS, not on the app's small stack. */
 static char bm_buf[4096];
 
 static void parse_buf(struct bookmarks *b, char *buf)
@@ -33,7 +25,6 @@ static void parse_buf(struct bookmarks *b, char *buf)
 		}
 		if (!p[0] || p[0] == '#')
 			continue;
-		/* title\ttitle  or just title */
 		tab = strchr(p, '\t');
 		if (tab)
 			*tab = '\0';
@@ -45,49 +36,28 @@ static void parse_buf(struct bookmarks *b, char *buf)
 	}
 }
 
-static void load_hfs(struct bookmarks *b)
-{
-	char *buf = bm_buf;
-	int fd, n = 0;
-
-	unlink(BM_TMP);
-	if (nug_disk("c\t" BM_HFS "\t" BM_TMP, NULL, NULL) < 0)
-		return;
-	fd = open(BM_TMP, O_RDONLY);
-	if (fd >= 0) {
-		n = (int)read(fd, buf, sizeof(bm_buf) - 1);
-		close(fd);
-	}
-	unlink(BM_TMP);
-	if (n < 0)
-		n = 0;
-	buf[n] = '\0';
-	parse_buf(b, buf);
-}
-
 void bm_load(struct bookmarks *b)
 {
-	char *buf = bm_buf;
+	char path[216];
 	int fd, n;
 
 	memset(b, 0, sizeof(*b));
-	if (prefs_home_ok()) {
-		fd = open(CFG_BM, O_RDONLY);
-		if (fd >= 0) {
-			n = (int)read(fd, buf, sizeof(bm_buf) - 1);
-			close(fd);
-			if (n < 0)
-				n = 0;
-			buf[n] = '\0';
-			parse_buf(b, buf);
-			return;
-		}
-		load_hfs(b);
-		if (b->n > 0)
-			bm_save(b);
+	if (!prefs_home_ok())
 		return;
+	prefs_cfg_file(path, (int)sizeof(path), "bookmarks");
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		prefs_cfg_file_legacy(path, (int)sizeof(path), "bookmarks");
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			return;
 	}
-	load_hfs(b);
+	n = (int)read(fd, bm_buf, sizeof(bm_buf) - 1);
+	close(fd);
+	if (n < 0)
+		n = 0;
+	bm_buf[n] = '\0';
+	parse_buf(b, bm_buf);
 }
 
 static int write_all(int fd, const char *buf, int n)
@@ -120,62 +90,31 @@ static int format_bm(struct bookmarks *b, char *buf, int bufsz)
 	return l;
 }
 
-static int save_linux(struct bookmarks *b)
-{
-	char *buf = bm_buf;
-	int fd, l;
-
-	prefs_cfg_dir();
-	l = format_bm(b, buf, (int)sizeof(bm_buf));
-	fd = open(CFG_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0)
-		return -1;
-	if (write_all(fd, buf, l) < 0) {
-		close(fd);
-		unlink(CFG_TMP);
-		return -1;
-	}
-	/* Bookmarks are rare; fsync is fine. Never call sync(). */
-	fsync(fd);
-	close(fd);
-	if (rename(CFG_TMP, CFG_BM) < 0) {
-		unlink(CFG_TMP);
-		return -1;
-	}
-	return 0;
-}
-
-static int save_hfs(struct bookmarks *b)
-{
-	char *buf = bm_buf;
-	int fd, l;
-
-	l = format_bm(b, buf, (int)sizeof(bm_buf));
-	fd = open(BM_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0)
-		return -1;
-	if (write_all(fd, buf, l) < 0) {
-		close(fd);
-		unlink(BM_TMP);
-		return -1;
-	}
-	close(fd);
-	nug_disk("k\t@0:NugPrefs", NULL, NULL);
-	nug_disk("x\t" BM_HFS, NULL, NULL);
-	if (nug_disk("c\t" BM_TMP "\t" BM_HFS, NULL, NULL) < 0) {
-		unlink(BM_TMP);
-		return -1;
-	}
-	nug_disk("f\t@0", NULL, NULL);
-	unlink(BM_TMP);
-	return 0;
-}
-
 int bm_save(struct bookmarks *b)
 {
-	if (prefs_home_ok())
-		return save_linux(b);
-	return save_hfs(b);
+	char path[216], tmp[224];
+	int fd, l;
+
+	if (!prefs_home_ok())
+		return -1;
+	prefs_cfg_dir();
+	prefs_cfg_file(path, (int)sizeof(path), "bookmarks");
+	prefs_cfg_file(tmp, (int)sizeof(tmp), "bookmarks.tmp");
+	l = format_bm(b, bm_buf, (int)sizeof(bm_buf));
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		return -1;
+	if (write_all(fd, bm_buf, l) < 0) {
+		close(fd);
+		unlink(tmp);
+		return -1;
+	}
+	close(fd);
+	if (rename(tmp, path) < 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
 }
 
 int bm_add(struct bookmarks *b, const char *title)

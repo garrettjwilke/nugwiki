@@ -32,8 +32,11 @@ struct nugwiki_prefs {
 	int toc_open;    /* 0/1: TOC sidebar expanded */
 	int toc_side;    /* TOC_SIDE_LEFT or TOC_SIDE_RIGHT */
 	int toc_w;       /* TOC sidebar width in pixels */
+	int toc_tab;     /* 0: Contents, 1: Bookmarks */
 	int art_x, art_y, art_w, art_h;
 	int art_max;     /* 0/1: main window maximized */
+	char body_font[32];
+	char head_font[32];
 };
 
 void prefs_init(struct nugwiki_prefs *p);
@@ -41,5 +44,7 @@ void prefs_load(struct nugwiki_prefs *p);
 int prefs_save(const struct nugwiki_prefs *p);
 int prefs_home_ok(void);
 void prefs_cfg_dir(void);
+int prefs_cfg_file(char *out, int cap, const char *leaf);
+int prefs_cfg_file_legacy(char *out, int cap, const char *leaf);
 
 #endif

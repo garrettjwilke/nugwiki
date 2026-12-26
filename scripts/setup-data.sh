@@ -11,7 +11,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DATA="${NUGWIKI_DATA:-$REPO/data}"
-DEFAULT_DUMP="${DUMP:-$REPO/../simplewiki-latest-pages-articles.xml.bz2}"
+DEFAULT_DUMP="${DUMP:-$REPO/dumps/simplewiki-latest-pages-articles.xml.bz2}"
 SRC="${1:-}"
 
 is_corpus_dir() {
