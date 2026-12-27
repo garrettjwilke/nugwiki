@@ -255,13 +255,6 @@ static int format_prefs(const struct nugwiki_prefs *p, char *buf, int bufsz)
 	if (c.head_font[0] && w < buf + bufsz - 48) {
 		w += snprintf(w, (size_t)(buf + bufsz - w), "head_font=%s\n", c.head_font);
 	}
-	if (c.art_x != PREFS_POS_AUTO && c.art_y != PREFS_POS_AUTO) {
-		w = append_kv(w, buf + bufsz, "art_x=", c.art_x);
-		w = append_kv(w, buf + bufsz, "art_y=", c.art_y);
-	}
-	w = append_kv(w, buf + bufsz, "art_w=", c.art_w);
-	w = append_kv(w, buf + bufsz, "art_h=", c.art_h);
-	w = append_kv(w, buf + bufsz, "art_max=", c.art_max);
 	return (int)(w - buf);
 }
 
