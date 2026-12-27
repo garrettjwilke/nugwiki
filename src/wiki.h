@@ -22,6 +22,8 @@
 #define WIKI_MAX_LINKS    256
 #define WIKI_HIST_MAX     32
 #define WIKI_SEARCH_MAX   24
+#define WIKI_SKIP_MAX     256
+#define WIKI_SKIP_KEY     32
 
 struct wiki_meta {
 	uint16_t version;
@@ -63,6 +65,13 @@ struct wiki_article {
 	char title[WIKI_TITLE_MAX];
 };
 
+struct wiki_skip_entry {
+	int32_t  idx;
+	uint16_t full_len;
+	uint8_t  key_len;
+	char     key[WIKI_SKIP_KEY];
+};
+
 struct wiki_pack {
 	char dir[WIKI_PATH_MAX];
 	struct wiki_meta meta;
@@ -70,6 +79,9 @@ struct wiki_pack {
 	int fd_titles;
 	int fd_shard;   /* lazily opened article shard (only one at a time) */
 	int shard_open; /* which shard fd_shard refers to, or -1 */
+	struct wiki_skip_entry *skip;
+	int skip_n;
+	int skip_built;
 	char title_buf[WIKI_TITLE_MAX];
 };
 
@@ -94,6 +106,10 @@ int wiki_find_title(struct wiki_pack *p, const char *title, struct wiki_idx *out
 /* Lower-bound index for prefix (may equal n_entries). */
 int wiki_prefix_lower(struct wiki_pack *p, const char *prefix);
 
+/* Bulk prefix search: returns number of matching hits (0..max_hits). */
+int wiki_search_prefix(struct wiki_pack *p, const char *prefix,
+		       char titles[][WIKI_TITLE_MAX], int *entries, int max_hits);
+
 int wiki_read_entry(struct wiki_pack *p, int index, struct wiki_idx *out);
 int wiki_read_title(struct wiki_pack *p, const struct wiki_idx *e, char *buf, int buflen);
 
@@ -102,6 +118,9 @@ void wiki_article_free(struct wiki_article *a);
 
 /* Load article for entry index (redirects already resolved by wiki_find_title). */
 int wiki_load_article(struct wiki_pack *p, int entry_index, struct wiki_article *a);
+
+/* Load article from an already-read non-redirect wiki_idx entry. */
+int wiki_load_article_idx(struct wiki_pack *p, const struct wiki_idx *e, struct wiki_article *a);
 
 /* Copy link target title into buf; returns length or -1. */
 int wiki_link_title(const struct wiki_article *a, int link_index, char *buf, int buflen);
